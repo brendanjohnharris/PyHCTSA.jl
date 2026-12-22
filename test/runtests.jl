@@ -177,6 +177,9 @@ end
     @test issetequal(names("distribution", config["distribution"]), names("distribution"))
     @test names("distribution", "mean", config["distribution"]["mean"]) ⊆ names("distribution")
     @test_throws PyException PyHCTSA.build_mops("not_a_module")
+
+    r = PyHCTSA.yaml.safe_load("!range [1, 6, 3]")    # 1, 4, 7: pyhctsa rounds the number of steps
+    @test PyHCTSA.py2dict(r) == pyconvert(Vector, r) == pyconvert(Vector, PyHCTSA.dict2py(PyHCTSA.py2dict(r)))
 end
 
 @testitem "Custom configuration" setup = [Setup] begin
@@ -184,6 +187,8 @@ end
     entry = Dict("base_name" => "ac", "ordered_args" => ["tau"], "configs" => [Dict("tau" => [1, 7], "zscore" => true)])
     mops = PyHCTSA.build_mops("correlation", "autocorr", entry)
     @test getnames(mops) == [:ac_1, :ac_7]
+    entry["configs"][1]["tau"] = (1, 7)    # the same as a vector
+    @test getnames(PyHCTSA.build_mops("correlation", "autocorr", entry)) == [:ac_1, :ac_7]
     entry["configs"] = repeat(entry["configs"], 2)
     @test_throws ArgumentError PyHCTSA.build_mops("correlation", "autocorr", entry)
 

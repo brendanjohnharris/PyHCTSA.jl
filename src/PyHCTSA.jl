@@ -79,7 +79,7 @@ function py2dict(pd::Py)
                 for (k, v) in pd.items()
         )
     elseif pyisinstance(pd, calculator.RangeList)    # `!range`, which pyhctsa names differently from a list
-        return pyconvert(Any, pd.start):pyconvert(Any, pd.step):pyconvert(Any, pd.stop)
+        return range(pyconvert(Any, pd.start); step = pyconvert(Any, pd.step), length = length(pd))
     elseif pyisinstance(pd, pybuiltins.list)
         return [py2dict(item) for item in pd]
     else
@@ -92,7 +92,7 @@ py2dict(x) = x
 
 "The reverse of `py2dict`"
 dict2py(d::AbstractDict) = pydict(dict2py(k) => dict2py(v) for (k, v) in d)
-dict2py(v::AbstractVector) = pylist(map(dict2py, v))
+dict2py(v::Union{AbstractVector, Tuple}) = pylist(map(dict2py, v))
 dict2py(r::AbstractRange) = calculator.RangeList(pylist(r), first(r), last(r), step(r))
 dict2py(s::Symbol) = Py(String(s))
 dict2py(x) = Py(x)
@@ -411,7 +411,7 @@ end
 
 function build_ops(mops = build_mops(), mopops = load_mopops())
     unlisted = filter(n -> !haskey(mopops, n), String.(getnames(mops)))
-    isempty(unlisted) || @warn "Left out $(length(unlisted)) feature functions of pyhctsa $(pyhctsa.__version__) that assets/mopops.json does not list; rebuild it with `PyHCTSA.cache_mopops()`" unlisted
+    isempty(unlisted) || @warn "Left out $(length(unlisted)) feature functions whose outputs `mopops` does not list; list them with `mopops, _ = PyHCTSA.cache_mopops(mops, path)`" unlisted
     return map(filter(mop -> haskey(mopops, String(getname(mop))), collect(mops))) do mop
         description = getdescription(mop)
         keywords = getkeywords(mop)
