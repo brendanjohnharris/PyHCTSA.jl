@@ -71,5 +71,5 @@ Python warnings are controlled separately via `PYTHON_WARNING_LEVEL`, which is p
 
 
 ## Notes
-- `hctsa` contains the 6406 features of pyhctsa 2.0.0; `hctsa90` contains the 5093 features from the fastest 90% of master operations.
+- `hctsa` contains the 6406 features of pyhctsa 2.0.0; `hctsa90` contains the 5138 features from the fastest 90% of master operations.
 - pyhctsa is licensed under GPL-3.0-or-later; PyHCTSA.jl is licensed under MIT.

@@ -12,15 +12,17 @@ using DelimitedFiles
 
 begin # * Parameters
     lengths = logrange(50, 10000, length = 20) .|> round .|> Int |> reverse |> Dim{:length}
-    X = map(cumsum ∘ randn, lengths)
+    ar1(n) = accumulate((y, e) -> 0.98y + e, randn(n)) # on random walks, slow functions can give up early and look fast
+    X = map(ar1, lengths)
     features = PyHCTSA.build_mops()
-    features(cumsum(randn(500)), Union{Py, PyException}) # warm up (precompile)
+    features(ar1(500), Union{Py, PyException}) # warm up (precompile)
 end
 
 begin # * Time
     times = map(Chart(Iterators.product, QualityLogger(; nlogs = 1000), Sequential()), Feat(getnames(features)), X) do name, x
         try
             f = features[name]
+            PyHCTSA.utils._TAU_CACHE.clear() # or the first function to need a delay pays for the others
             t = @timed f(x)
             return t.time
         catch e
