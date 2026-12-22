@@ -20,6 +20,8 @@ const yaml = pynew()
 const numpy = pynew()
 const pkgutil = pynew()
 const numbers = pynew()
+const pyjson = pynew()
+const legacy_names = pynew()
 
 export hctsa, hctsa90
 
@@ -44,6 +46,9 @@ function __init__()
     pycopy!(yaml, pyimport("yaml"))
     pycopy!(numpy, pyimport("numpy"))
     pycopy!(numbers, pyimport("numbers"))
+    pycopy!(pyjson, pyimport("json"))
+    # pyhctsa 2 keeps the names of the MATLAB toolbox (`legacy_name`) in a file of their own
+    pycopy!(legacy_names, python_config(_default_config_path("hctsa_mapping.yaml")))
 
     # * Load all Operation submodules
     pycopy!(pkgutil, pyimport("pkgutil"))
@@ -73,6 +78,8 @@ function py2dict(pd::Py)
             PythonCall.pyconvert(String, k) => py2dict(v)
                 for (k, v) in pd.items()
         )
+    elseif pyisinstance(pd, calculator.RangeList)    # `!range`, which pyhctsa names differently from a list
+        return pyconvert(Any, pd.start):pyconvert(Any, pd.step):pyconvert(Any, pd.stop)
     elseif pyisinstance(pd, pybuiltins.list)
         return [py2dict(item) for item in pd]
     else
@@ -82,6 +89,13 @@ function py2dict(pd::Py)
 end
 py2dict(pd::PyDict) = py2dict(Py(pd))
 py2dict(x) = x
+
+"The reverse of `py2dict`"
+dict2py(d::AbstractDict) = pydict(dict2py(k) => dict2py(v) for (k, v) in d)
+dict2py(v::AbstractVector) = pylist(map(dict2py, v))
+dict2py(r::AbstractRange) = calculator.RangeList(pylist(r), first(r), last(r), step(r))
+dict2py(s::Symbol) = Py(String(s))
+dict2py(x) = Py(x)
 
 function _metadata_dependencies(mop::Dict)
     deps = haskey(mop, "dependencies") ?
@@ -108,66 +122,45 @@ function description(mop::Dict)
     return JSON.json(md)
 end
 
-"One pyhctsa `FeatureCalculator` per configuration file, built once in each process; the empty path is pyhctsa's own file"
-const calculators = Dict{String, Py}()
-function feature_calculator(path = "")
-    return PythonCall.GIL.@lock get!(calculators, path) do
-        isempty(path) ? calculator.FeatureCalculator() : calculator.FeatureCalculator(path)
-    end
+function _default_config_path(name = "feature_config.yaml")
+    pyhctsa_file = pyconvert(String, PyHCTSA.pyhctsa.__file__)
+    cfg_path = normpath(joinpath(dirname(pyhctsa_file), "configurations", name))
+    isfile(cfg_path) ||
+        throw(ArgumentError("pyhctsa configuration file not found at $cfg_path"))
+    return cfg_path
 end
-
-"The configuration at `path` as pyhctsa parses it"
-function python_config(path = "")
-    file = pyconvert(String, pybuiltins.str(feature_calculator(path).config_path))
-    return yaml.safe_load(read(file, String))
-end
-
-const RESCORED = ("decimate_ac1e", "decimate_ac1e-rank", "detrend")    # pyhctsa z-scores again after these
-const zscored = Dict{String, Dict{String, Py}}()
+python_config(path = nothing) = yaml.safe_load(read(something(path, _default_config_path()), String))
 
 """
-    zscored_functions(path = "")
+    load_config(path = nothing)
 
-The feature functions that pyhctsa calls on the z-scored series, by label and without that step:
-they take the output of `numpy_zscore`, which a feature set shares between them. Functions that
-z-score again after a `preprocess` step (`RESCORED`) are left out, and take the raw series.
+The pyhctsa configuration at `path` (default: pyhctsa's own), as nested `Dict`s: operations module,
+then operation, then entry. A `!range` becomes a Julia range.
 """
-function zscored_functions(path = "")
-    return PythonCall.GIL.@lock get!(zscored, path) do
-        config = python_config(path)
-        for (m, ops) in pylist(config.items())
-            for (op, entry) in pylist(ops.items())
-                configs = filter(collect(entry.get("configs", pylist()))) do c
-                    pytruth(c.get("zscore", false)) && pyconvert(Any, c.get("preprocess")) ∉ RESCORED
-                end
-                foreach(c -> c["zscore"] = false, configs)
-                isempty(configs) ? ops.pop(op) : (entry["configs"] = pylist(configs))
-            end
-            pytruth(ops) || config.pop(m)
-        end
-        pytruth(config) || return Dict{String, Py}()
-        funcs = calculator.FeatureCalculator._from_config(config).feature_funcs
-        # pyhctsa marks a function that does not z-score with `_raw`
-        return Dict{String, Py}(replace(pyconvert(String, l), r"_raw(?!.*_raw)" => "") => f for (l, f) in funcs.items())
-    end
-end
+load_config(path = nothing) = py2dict(python_config(path))
+
+"The functions that pyhctsa built in this process, by the configuration (as JSON) they were built from"
+const feature_funcs = Dict{String, Vector{Py}}()
 
 """
-    mop_func(label, path = "")
+    mop_func(label, config, i)
 
-A function that calls pyhctsa's own feature function `label`: on the z-scored series if
-`zscored_functions` has it, otherwise on the raw one. pyhctsa applies every other key of the
-configuration entry (`abs`, `preprocess`, `select`, `exclude`, `min_length`, ...).
+A function that calls the `i`th feature function that pyhctsa builds from `config`, a configuration
+written as JSON.
 """
-function mop_func(label::String, path::String = "")
-    # Hold only strings, never a `Py`: the closure is serialized to Distributed workers, and each
-    # worker looks the function up in its own calculator.
+function mop_func(label::String, config::String, i::Integer)
+    # Hold only plain data, never a `Py`: the closure is serialized to Distributed workers, and
+    # PythonCall's pickling of `Py` objects is not robust under the cluster's multithreaded/high-GC
+    # conditions (UnicodeDecodeError/UnpicklingError/EOFError on workers). Each worker builds the
+    # function itself.
     return function f(x)
         x isa PyException && return x    # the series could not be z-scored
         try
             return PythonCall.GIL.@lock begin
-                func = get(() -> feature_calculator(path).feature_funcs[label], zscored_functions(path), label)
-                func(x)
+                funcs = get!(feature_funcs, config) do
+                    collect(calculator.FeatureCalculator._from_config(pyjson.loads(config)).feature_funcs.values())
+                end
+                funcs[i](x)
             end
         catch e
             @debug "Error computing feature $label" exception = (e, catch_backtrace())
@@ -176,12 +169,8 @@ function mop_func(label::String, path::String = "")
     end
 end
 
-as_numpy(x) = Py(collect(Float64, x)).to_numpy(; copy = false)
-# `SuperFeature`s, so that a feature set also shares them between functions with several outputs
-const numpy_identity = SuperFeature(
-    as_numpy, :numpy_identity,
-    "𝐱 → 𝐱", ["normalization"], Identity
-)
+# * Preprocessing features. As `SuperFeature`s, a feature set also shares them between functions with several outputs
+as_numpy(x) = Py(convert(Vector{Float64}, collect(x))).to_numpy(; copy = false)    # `collect` first: it unwraps a DimArray
 
 "pyhctsa's z-score of `x`, or the exception it raises if `x` is constant or contains NaN or Inf"
 function z_score(x)
@@ -192,47 +181,81 @@ function z_score(x)
         return e isa PyException ? e : rethrow()
     end
 end
+absolute(x) = x isa PyException ? x : numpy.abs(x)
+
+const numpy_identity = SuperFeature(
+    as_numpy, :numpy_identity,
+    "𝐱 → 𝐱", ["normalization"], Identity
+)
 const numpy_zscore = SuperFeature(
     z_score, :numpy_zscore,
     "𝐱 → (𝐱 - μ(𝐱))/σ(𝐱)", ["normalization"], Identity
 )
+const numpy_abs = SuperFeature(
+    absolute ∘ as_numpy, :abs,
+    "𝐱 → |𝐱|", ["normalization"], Identity
+)
+const numpy_abs_zscore = SuperFeature(
+    absolute ∘ z_score, :numpy_abs_zscore,
+    "𝐱 → |(𝐱 - μ(𝐱))/σ(𝐱)|", ["normalization"], Identity
+)
+const RESCORED = ("decimate_ac1e", "decimate_ac1e-rank", "detrend")    # pyhctsa z-scores again after these
 
-"""
-    load_config(path = "")
-
-The pyhctsa configuration at `path` (default: pyhctsa's own), as nested `Dict`s: operations module,
-then operation, then entry.
-"""
-load_config(path = "") = py2dict(python_config(path))
-
-"""
-    build_mops([module_name]; path = "")
-
-One `SuperFeature` per feature function of the pyhctsa configuration at `path` (default: pyhctsa's
-own), optionally only those of one operations module, such as `"distribution"`. After editing the
-file, restart Julia: each process keeps the calculator it has built.
-"""
-function build_mops(module_name = nothing; path = "")
-    isempty(path) || (path = abspath(path))    # a Distributed worker may run in another folder
-    # pyhctsa 2 keeps the names of the MATLAB toolbox (`legacy_name`) in a file of their own
-    names_file = joinpath(dirname(pyconvert(String, pyhctsa.__file__)), "configurations", "hctsa_mapping.yaml")
-    legacy = py2dict(yaml.safe_load(read(names_file, String)))
-    entries = Dict(
-        entry["base_name"] => (m, merge(get(get(legacy, m, Dict()), op, Dict()), entry))
-            for (m, ops) in load_config(path) for (op, entry) in ops
-    )
-    labels = pyconvert(Vector{String}, pylist(feature_calculator(path).feature_funcs.keys()))
-    mops = SuperFeature[]
-    for label in labels
-        # A label is the base name of its operation, then the parameter values
-        base = argmax(length, filter(b -> startswith(label * "_", b * "_"), keys(entries)))
-        m, entry = entries[base]
-        isnothing(module_name) || m == module_name || continue
-        input = haskey(zscored_functions(path), label) ? numpy_zscore : numpy_identity
-        push!(mops, SuperFeature(mop_func(label, path), Symbol(label), description(entry), [m], input))
-    end
-    return SuperFeatureSet(mops)
+function mop_set(mops)
+    mops = collect(SuperFeature, mops)
+    names = getname.(mops)
+    repeated = unique(filter(n -> count(==(n), names) > 1, names))
+    isempty(repeated) || throw(ArgumentError("Several entries of the configuration give the names $repeated"))
+    return FeatureSet(mops)
 end
+
+"""
+    build_mops([config])
+    build_mops(module_name[, path])
+    build_mops(module_name, operations)
+    build_mops(module_name, operation, entry)
+
+One `SuperFeature` per feature function of a pyhctsa configuration: a whole one, as `load_config`
+returns it (default: pyhctsa's own); one operations module, such as `"distribution"`; or one entry.
+pyhctsa builds and names the functions. The series is z-scored in a shared step (`numpy_zscore`),
+except for functions that z-score again after a `preprocess` step.
+"""
+function build_mops(module_name::String, func_name::String, mopconfig::Union{AbstractDict, Py})
+    entry = dict2py(mopconfig)
+    legacy = legacy_names.get(module_name, pydict()).get(func_name, pydict())
+    info = description(py2dict(pydict(base_name = func_name) | legacy | entry))
+    with(config) = pydict([(module_name, pydict([(func_name, entry | pydict(configs = pylist([config])))]))])
+    mops = SuperFeature[]
+    for config in entry.get("configs", pylist([pydict()]))
+        labels = calculator.FeatureCalculator._from_config(with(config.copy())).feature_funcs    # empties `config`
+        config = config.copy()
+        preprocess = pyconvert(Any, config.get("preprocess"))
+        do_zscore = preprocess ∉ RESCORED && pytruth(config.pop("zscore", false))
+        do_absval = isnothing(preprocess) && pytruth(config.pop("abs", false))
+        if do_zscore && do_absval
+            super = numpy_abs_zscore
+        elseif do_zscore
+            super = numpy_zscore
+        elseif do_absval
+            super = numpy_abs
+        else
+            super = numpy_identity
+        end
+        json = pyconvert(String, pyjson.dumps(with(config)))
+        for (i, label) in enumerate(pyconvert(Vector{String}, pylist(labels)))
+            push!(mops, SuperFeature(mop_func(label, json, i), Symbol(label), info, [module_name], super))
+        end
+    end
+    return mop_set(mops)
+end
+function build_mops(module_name::String, mopconfigs::Union{AbstractDict, Py})
+    return mop_set(mop for (f, entry) in dict2py(mopconfigs).items() for mop in build_mops(module_name, pyconvert(String, f), entry))
+end
+function build_mops(mopconfigs::Union{AbstractDict, Py})
+    return mop_set(mop for (m, ops) in dict2py(mopconfigs).items() for mop in build_mops(pyconvert(String, m), ops))
+end
+build_mops(module_name::String, path...) = build_mops(module_name, python_config(path...)[module_name])
+build_mops() = build_mops(python_config())
 
 function convert_op(mopval, mopname = "")
     if pyhasattr(mopval, "ndim") && pyhasattr(mopval, "size") && pyhasattr(mopval, "item")

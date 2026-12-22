@@ -23,6 +23,7 @@ end
     @test config isa Dict
     @test !isempty(config)
     @test haskey(config, "distribution")
+    @test isfile(PyHCTSA._default_config_path())
 end
 
 @testitem "build_mops" setup = [Setup] begin
@@ -140,44 +141,64 @@ end
     @test all(isapprox.(collect(y), last.(reference); rtol = 1.0e-6))
 
     # 40 samples are too few for `min_length` (first name) and `field_min_length` (second name)
-    short = hctsa[[Symbol("drifting_mean_fix_100.max"), Symbol("range_evolve.p1"), Symbol("range_evolve.p10")]]
+    short = hctsa[[Symbol("moving_threshold_0p1_0p02.meanq"), Symbol("range_evolve.p1"), Symbol("range_evolve.p10")]]
     z = collect(short(reference_series(40)))
     @test isnan(z[1]) && isnan(z[2])
     @test z[3] ≈ 0.24708954788948811
 end
 
-@testitem "The z-score is a shared step" setup = [Setup] begin
+@testitem "Preprocessing is shared" setup = [Setup] begin
     input(f) = getname(getsuper(f))
     @test input(hctsa[:ac_1]) == :numpy_zscore
     @test input(getsuper(hctsa[Symbol("quantilogram_1.q05")])) == :numpy_zscore
+    @test input(hctsa[:ac_10_abs]) == :numpy_abs_zscore
     @test input(hctsa[:mean_norm_raw]) == :numpy_identity
     @test input(hctsa[:ac_1_lindt]) == :numpy_identity    # pyhctsa z-scores again after detrending
 
     fs = hctsa[[:ac_1, :ac_2, Symbol("quantilogram_1.q05"), Symbol("fluctuation_analysis_dfa_1_mag.alpha")]]
     n = Ref(0)
     z_score = PyHCTSA.utils.z_score
+    counted = pyfunc(x -> (n[] += 1; z_score(x)))
     try
-        PyHCTSA.utils.z_score = pyfunc(x -> (n[] += 1; z_score(x)))
+        PyHCTSA.utils.z_score = PyHCTSA.calculator.z_score = counted    # the shared step, and pyhctsa's own
         fs(randn(200))
     finally
-        PyHCTSA.utils.z_score = z_score
+        PyHCTSA.utils.z_score = PyHCTSA.calculator.z_score = z_score
     end
     @test n[] == 2    # for features with one output, then for functions with several
 end
 
-@testitem "Custom configuration file" setup = [Setup] begin
-    config = PyHCTSA.yaml.safe_load(read(string(PyHCTSA.feature_calculator().config_path), String))
-    custom = PythonCall.pydict(distribution = config["distribution"])
-    dir = mktempdir()
-    write(joinpath(dir, "custom.yaml"), string(PyHCTSA.yaml.safe_dump(custom; sort_keys = false)))
+@testitem "build_mops overload consistency" setup = [Setup] begin
+    names(args...) = getnames(PyHCTSA.build_mops(args...))
+    config = PyHCTSA.load_config()
+    @test issetequal(names(config), names())    # includes functions named after a `!range`
+    @test names("distribution") ⊆ names()
+    @test names("distribution", PyHCTSA._default_config_path()) == names("distribution")
+    @test issetequal(names("distribution", config["distribution"]), names("distribution"))
+    @test names("distribution", "mean", config["distribution"]["mean"]) ⊆ names("distribution")
+    @test_throws PyException PyHCTSA.build_mops("not_a_module")
+end
 
-    mops = cd(() -> PyHCTSA.build_mops(; path = "custom.yaml"), dir)
-    default = PyHCTSA.build_mops("distribution")
-    @test getnames(mops) == getnames(default)
+@testitem "Custom configuration" setup = [Setup] begin
+    using Serialization
+    entry = Dict("base_name" => "ac", "ordered_args" => ["tau"], "configs" => [Dict("tau" => [1, 7], "zscore" => true)])
+    mops = PyHCTSA.build_mops("correlation", "autocorr", entry)
+    @test getnames(mops) == [:ac_1, :ac_7]
+    entry["configs"] = repeat(entry["configs"], 2)
+    @test_throws ArgumentError PyHCTSA.build_mops("correlation", "autocorr", entry)
 
-    foreach(empty!, (PyHCTSA.calculators, PyHCTSA.zscored))    # as on a new Distributed worker that runs in another folder
     x = randn(200)
-    @test pyconvert(Float64, mops[1](x)) == pyconvert(Float64, default[1](x))
+    io = IOBuffer()
+    serialize(io, mops[2])
+    empty!(PyHCTSA.feature_funcs)    # as on a new Distributed worker
+    @test pyconvert(Float64, deserialize(seekstart(io))(x)) == hctsa[:ac_7](x)
+end
+
+@testitem "Labelled series" setup = [Setup] begin
+    using PyHCTSA.DimensionalData
+    x = randn(200)
+    fs = hctsa[[:ac_1, :mean_norm_raw]]
+    @test collect(fs(DimArray(x, (Ti(1:200),)))) == collect(fs(x))
 end
 
 @testitem "convert_op and get_op behavior" setup = [Setup] begin

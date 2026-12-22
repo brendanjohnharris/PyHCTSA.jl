@@ -63,8 +63,8 @@ Python warnings are controlled separately via `PYTHON_WARNING_LEVEL`, which is p
 
 
 ## Core API
-- `PyHCTSA.load_config(path = "")`: Load pyhctsa YAML config.
-- `PyHCTSA.build_mops([module_name]; path = "")`: Build master operations from config.
+- `PyHCTSA.load_config(path=nothing)`: Load pyhctsa YAML config.
+- `PyHCTSA.build_mops(...)`: Build master operations from config.
 - `PyHCTSA.cache_mopops(mops, path)`: Cache mop output-key structure.
 - `PyHCTSA.build_ops(mops, mopops)`: Build scalar operation set.
 - `PyHCTSA.testdata(name)`: Load packaged test datasets.
