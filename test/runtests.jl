@@ -183,14 +183,26 @@ end
     @test isnan(PyHCTSA.get_op(d3, "missing", mop))
     @test PyHCTSA.get_op(Py(7.0), "missing", mop) == 7.0
     @test isnan(PyHCTSA.get_op(Py(Inf), "missing", mop))
+
+    for bad in (pybuiltins.ValueError("bad"), PythonCall.pylist([1, 2]))
+        @test isnan(PyHCTSA.convert_op(bad, "bad"))
+        @test isnan(PyHCTSA.get_op(bad, "missing", mop))
+    end
+    @test isnan(PyHCTSA.get_op(PyHCTSA.numpy.zeros(2), "missing", mop))
+end
+
+@testitem "Features that raise an exception give NaN" setup = [Setup] begin
+    # pyhctsa cannot z-score a constant series
+    fs = hctsa[[:ac_1, Symbol("quantilogram_1.q05")]]
+    @test all(isnan, fs(ones(200)))
 end
 
 @testitem "mop_quality classification" setup = [Setup] begin
     d = PythonCall.pydict()
     d["x"] = 1
-    vals = Any[1.0, Py(2), Py("bad"), d]
+    vals = Any[1.0, Py(2), Py("bad"), d, pybuiltins.ValueError("bad"), PyHCTSA.numpy.zeros(2), PythonCall.pylist([1])]
     q = PyHCTSA.mop_quality(vals)
-    @test q == [true, true, false, true]
+    @test q == [true, true, false, true, false, true, false]
 end
 
 @testitem "cache_mopops and load_mopops round-trip" setup = [Setup] begin
@@ -209,6 +221,17 @@ end
     loaded = PyHCTSA.load_mopops(tmp)
     @test loaded isa JSON.Object
     @test sort(string.(keys(loaded))) == sort(string.(keys(mopops)))
+
+    # Most functions of this module have several outputs
+    several, _ = PyHCTSA.cache_mopops(PyHCTSA.build_mops("medical"), tmp)
+    packaged = PyHCTSA.load_mopops()
+    @test any(!isempty, values(several))
+    @test all(name -> several[name] == packaged[name], keys(several))
+end
+
+@testitem "hctsa90 falls back to all features without its asset" setup = [Setup] begin
+    fs = @test_logs (:warn, r"hctsa90 asset not found") PyHCTSA.load_hctsa90(hctsa, tempname())
+    @test length(fs) == length(hctsa)
 end
 
 @testitem "build_ops works with subset and mopops" setup = [Setup] begin
