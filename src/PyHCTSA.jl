@@ -116,19 +116,59 @@ function feature_calculator(path = "")
     end
 end
 
+"The configuration at `path` as pyhctsa parses it"
+function python_config(path = "")
+    file = pyconvert(String, pybuiltins.str(feature_calculator(path).config_path))
+    return yaml.safe_load(read(file, String))
+end
+
+const RESCORED = ("decimate_ac1e", "decimate_ac1e-rank", "detrend")    # pyhctsa z-scores again after these
+const zscored = Dict{String, Dict{String, Py}}()
+
+"""
+    zscored_functions(path = "")
+
+The feature functions that pyhctsa calls on the z-scored series, by label and without that step:
+they take the output of `numpy_zscore`, which a feature set shares between them. Functions that
+z-score again after a `preprocess` step (`RESCORED`) are left out, and take the raw series.
+"""
+function zscored_functions(path = "")
+    return PythonCall.GIL.@lock get!(zscored, path) do
+        config = python_config(path)
+        for (m, ops) in pylist(config.items())
+            for (op, entry) in pylist(ops.items())
+                configs = filter(collect(entry.get("configs", pylist()))) do c
+                    pytruth(c.get("zscore", false)) && pyconvert(Any, c.get("preprocess")) ∉ RESCORED
+                end
+                foreach(c -> c["zscore"] = false, configs)
+                isempty(configs) ? ops.pop(op) : (entry["configs"] = pylist(configs))
+            end
+            pytruth(ops) || config.pop(m)
+        end
+        pytruth(config) || return Dict{String, Py}()
+        funcs = calculator.FeatureCalculator._from_config(config).feature_funcs
+        # pyhctsa marks a function that does not z-score with `_raw`
+        return Dict{String, Py}(replace(pyconvert(String, l), r"_raw(?!.*_raw)" => "") => f for (l, f) in funcs.items())
+    end
+end
+
 """
     mop_func(label, path = "")
 
-A function that calls pyhctsa's own feature function `label`. pyhctsa applies every key of the
-configuration entry (`zscore`, `abs`, `preprocess`, `select`, `exclude`, `min_length`, ...), so
-the function takes the raw time series.
+A function that calls pyhctsa's own feature function `label`: on the z-scored series if
+`zscored_functions` has it, otherwise on the raw one. pyhctsa applies every other key of the
+configuration entry (`abs`, `preprocess`, `select`, `exclude`, `min_length`, ...).
 """
 function mop_func(label::String, path::String = "")
     # Hold only strings, never a `Py`: the closure is serialized to Distributed workers, and each
     # worker looks the function up in its own calculator.
     return function f(x)
+        x isa PyException && return x    # the series could not be z-scored
         try
-            return PythonCall.GIL.@lock feature_calculator(path).feature_funcs[label](x)
+            return PythonCall.GIL.@lock begin
+                func = get(() -> feature_calculator(path).feature_funcs[label], zscored_functions(path), label)
+                func(x)
+            end
         catch e
             @debug "Error computing feature $label" exception = (e, catch_backtrace())
             return e
@@ -137,9 +177,24 @@ function mop_func(label::String, path::String = "")
 end
 
 as_numpy(x) = Py(collect(Float64, x)).to_numpy(; copy = false)
-const numpy_identity = Feature(
-    as_numpy ∘ Identity, :numpy_identity,
-    "𝐱 → 𝐱", ["normalization"]
+# `SuperFeature`s, so that a feature set also shares them between functions with several outputs
+const numpy_identity = SuperFeature(
+    as_numpy, :numpy_identity,
+    "𝐱 → 𝐱", ["normalization"], Identity
+)
+
+"pyhctsa's z-score of `x`, or the exception it raises if `x` is constant or contains NaN or Inf"
+function z_score(x)
+    y = as_numpy(x)
+    try
+        return PythonCall.GIL.@lock utils.z_score(y)
+    catch e
+        return e isa PyException ? e : rethrow()
+    end
+end
+const numpy_zscore = SuperFeature(
+    z_score, :numpy_zscore,
+    "𝐱 → (𝐱 - μ(𝐱))/σ(𝐱)", ["normalization"], Identity
 )
 
 """
@@ -148,10 +203,7 @@ const numpy_identity = Feature(
 The pyhctsa configuration at `path` (default: pyhctsa's own), as nested `Dict`s: operations module,
 then operation, then entry.
 """
-function load_config(path = "")
-    file = pyconvert(String, pybuiltins.str(feature_calculator(path).config_path))
-    return py2dict(yaml.safe_load(read(file, String)))
-end
+load_config(path = "") = py2dict(python_config(path))
 
 """
     build_mops([module_name]; path = "")
@@ -176,7 +228,8 @@ function build_mops(module_name = nothing; path = "")
         base = argmax(length, filter(b -> startswith(label * "_", b * "_"), keys(entries)))
         m, entry = entries[base]
         isnothing(module_name) || m == module_name || continue
-        push!(mops, SuperFeature(mop_func(label, path), Symbol(label), description(entry), [m], numpy_identity))
+        input = haskey(zscored_functions(path), label) ? numpy_zscore : numpy_identity
+        push!(mops, SuperFeature(mop_func(label, path), Symbol(label), description(entry), [m], input))
     end
     return SuperFeatureSet(mops)
 end

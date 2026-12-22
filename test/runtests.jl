@@ -146,6 +146,25 @@ end
     @test z[3] ≈ 0.24708954788948811
 end
 
+@testitem "The z-score is a shared step" setup = [Setup] begin
+    input(f) = getname(getsuper(f))
+    @test input(hctsa[:ac_1]) == :numpy_zscore
+    @test input(getsuper(hctsa[Symbol("quantilogram_1.q05")])) == :numpy_zscore
+    @test input(hctsa[:mean_norm_raw]) == :numpy_identity
+    @test input(hctsa[:ac_1_lindt]) == :numpy_identity    # pyhctsa z-scores again after detrending
+
+    fs = hctsa[[:ac_1, :ac_2, Symbol("quantilogram_1.q05"), Symbol("fluctuation_analysis_dfa_1_mag.alpha")]]
+    n = Ref(0)
+    z_score = PyHCTSA.utils.z_score
+    try
+        PyHCTSA.utils.z_score = pyfunc(x -> (n[] += 1; z_score(x)))
+        fs(randn(200))
+    finally
+        PyHCTSA.utils.z_score = z_score
+    end
+    @test n[] == 2    # for features with one output, then for functions with several
+end
+
 @testitem "Custom configuration file" setup = [Setup] begin
     config = PyHCTSA.yaml.safe_load(read(string(PyHCTSA.feature_calculator().config_path), String))
     custom = PythonCall.pydict(distribution = config["distribution"])
@@ -156,7 +175,7 @@ end
     default = PyHCTSA.build_mops("distribution")
     @test getnames(mops) == getnames(default)
 
-    empty!(PyHCTSA.calculators)    # as on a new Distributed worker that runs in another folder
+    foreach(empty!, (PyHCTSA.calculators, PyHCTSA.zscored))    # as on a new Distributed worker that runs in another folder
     x = randn(200)
     @test pyconvert(Float64, mops[1](x)) == pyconvert(Float64, default[1](x))
 end
