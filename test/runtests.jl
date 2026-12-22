@@ -146,6 +146,21 @@ end
     @test z[3] ≈ 0.24708954788948811
 end
 
+@testitem "Custom configuration file" setup = [Setup] begin
+    config = PyHCTSA.yaml.safe_load(read(string(PyHCTSA.feature_calculator().config_path), String))
+    custom = PythonCall.pydict(distribution = config["distribution"])
+    dir = mktempdir()
+    write(joinpath(dir, "custom.yaml"), string(PyHCTSA.yaml.safe_dump(custom; sort_keys = false)))
+
+    mops = cd(() -> PyHCTSA.build_mops(; path = "custom.yaml"), dir)
+    default = PyHCTSA.build_mops("distribution")
+    @test getnames(mops) == getnames(default)
+
+    empty!(PyHCTSA.calculators)    # as on a new Distributed worker that runs in another folder
+    x = randn(200)
+    @test pyconvert(Float64, mops[1](x)) == pyconvert(Float64, default[1](x))
+end
+
 @testitem "convert_op and get_op behavior" setup = [Setup] begin
     mops = PyHCTSA.build_mops("distribution")
     mop = collect(mops)[1]

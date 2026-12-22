@@ -157,9 +157,11 @@ end
     build_mops([module_name]; path = "")
 
 One `SuperFeature` per feature function of the pyhctsa configuration at `path` (default: pyhctsa's
-own), optionally only those of one operations module, such as `"distribution"`.
+own), optionally only those of one operations module, such as `"distribution"`. After editing the
+file, restart Julia: each process keeps the calculator it has built.
 """
 function build_mops(module_name = nothing; path = "")
+    isempty(path) || (path = abspath(path))    # a Distributed worker may run in another folder
     # pyhctsa 2 keeps the names of the MATLAB toolbox (`legacy_name`) in a file of their own
     names_file = joinpath(dirname(pyconvert(String, pyhctsa.__file__)), "configurations", "hctsa_mapping.yaml")
     legacy = py2dict(yaml.safe_load(read(names_file, String)))
