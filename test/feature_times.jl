@@ -13,20 +13,19 @@ using DelimitedFiles
 begin # * Parameters
     lengths = logrange(50, 10000, length = 20) .|> round .|> Int |> reverse |> Dim{:length}
     ar1(n) = accumulate((y, e) -> 0.98y + e, randn(n)) # on random walks, slow functions can give up early and look fast
-    X = map(ar1, lengths)
     features = PyHCTSA.build_mops()
     features(ar1(500), Union{Py, PyException}) # warm up (precompile)
 end
 
 begin # * Time
-    times = map(Chart(Iterators.product, QualityLogger(; nlogs = 1000), Sequential()), Feat(getnames(features)), X) do name, x
+    times = map(Chart(Iterators.product, QualityLogger(; nlogs = 1000), Sequential()), Feat(getnames(features)), lengths) do name, n
         try
             f = features[name]
-            PyHCTSA.utils._TAU_CACHE.clear() # or the first function to need a delay pays for the others
+            x = ar1(n) # a new series each time, or pyhctsa reuses what other functions computed on it
             t = @timed f(x)
             return t.time
         catch e
-            @warn "Error computing feature $name for length $(length(x))" exception = (e, catch_backtrace())
+            @warn "Error computing feature $name for length $n" exception = (e, catch_backtrace())
             return NaN
         end
     end
