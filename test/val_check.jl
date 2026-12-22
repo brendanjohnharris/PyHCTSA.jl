@@ -58,7 +58,7 @@ Q = map(enumerate(anames)) do (i, fname)
     if isnan(_a) && isnan(_b)
         return true
     end
-    q = isapprox(_a, _b, rtol = 1.0e-3, atol = 1.0e-4)
+    q = isapprox(_a, _b, rtol = 1.0e-8)
     if !q
         @warn "Mismatch on feature $(fname): Julia $(_a) vs Python $(_b)"
     end
@@ -67,14 +67,7 @@ end
 @testset "val_check julia vs pyhctsa agreement" begin
     using Statistics
     @test length(Q) == length(anames)
-    # Some features can diverge due to tiny z-score differences amplified downstream.
-    @test mean(Q) >= 0.95
-end
-
-begin # * Notes
-    # Some spectral_summaries features take logs on spectral bins. There is a minor discrepancy
-    # between python zscore and julia zscore that result sin machine-precision differences,
-    # which the logs amplify. So the discrepancies in these log features are expected.
+    @test all(Q)
 end
 
 begin # * Time feature by feature

@@ -31,7 +31,6 @@ const PYTHON_WARNING_LEVEL = let env_level = get(ENV, "PYTHON_WARNING_LEVEL", ""
     isempty(env_level) ? @load_preference("python_warning_level", "ignore") : env_level
 end
 
-const PREPROCESS_CONFIG_KEYS = Set(["zscore", "abs"])
 DEFAULT_CHART() = Chart(ProgressLogger())
 
 hctsa = nothing
@@ -109,275 +108,75 @@ function description(mop::Dict)
     return JSON.json(md)
 end
 
-function keywords(mop::Dict)
-    if haskey(mop, "labels") && mop["labels"] isa AbstractVector
-        return String.(mop["labels"])
+"One pyhctsa `FeatureCalculator` per configuration file, built once in each process; the empty path is pyhctsa's own file"
+const calculators = Dict{String, Py}()
+function feature_calculator(path = "")
+    return PythonCall.GIL.@lock get!(calculators, path) do
+        isempty(path) ? calculator.FeatureCalculator() : calculator.FeatureCalculator(path)
     end
-    return String[]
 end
 
-_keystring(k) = k isa AbstractString ? String(k) : string(k)
+"""
+    mop_func(label, path = "")
 
-function normalize_config(x::AbstractVector)
-    return pylist(x)
-end
-normalize_config(x) = identity(x)
-function mop_func(module_name::String, func_name::String, config::Dict)
-    # Keep `config` as plain Julia data (drop preprocessing keys, but *defer* the
-    # `pylist` conversion) and resolve the Python operation lazily inside the
-    # call. This keeps the returned closure free of any `Py` objects, so it can
-    # be serialized to Distributed (`Pmap`) workers without triggering
-    # PythonCall's pickle-based `Py` serialization, which is not robust under the
-    # cluster's multithreaded/high-GC conditions and corrupts the byte stream
-    # (manifesting as UnicodeDecodeError/UnpicklingError/EOFError on workers).
-    # Each worker resolves the operation from its own local `pyOperations`.
-    config = [
-        Symbol(k) => v
-            for (k, v) in config if _keystring(k) ∉ PREPROCESS_CONFIG_KEYS
-    ]
+A function that calls pyhctsa's own feature function `label`. pyhctsa applies every key of the
+configuration entry (`zscore`, `abs`, `preprocess`, `select`, `exclude`, `min_length`, ...), so
+the function takes the raw time series.
+"""
+function mop_func(label::String, path::String = "")
+    # Hold only strings, never a `Py`: the closure is serialized to Distributed workers, and each
+    # worker looks the function up in its own calculator.
     return function f(x)
         try
-            return PythonCall.GIL.@lock begin
-                op_module = getproperty(PyHCTSA.pyOperations, module_name)
-                op_func = getproperty(op_module, func_name)
-                kwargs = [k => normalize_config(v) for (k, v) in config]
-                op_func(x; kwargs...)
-            end
+            return PythonCall.GIL.@lock feature_calculator(path).feature_funcs[label](x)
         catch e
-            @debug "Error computing feature $module_name:$func_name" exception = (
-                e,
-                catch_backtrace(),
-            )
+            @debug "Error computing feature $label" exception = (e, catch_backtrace())
             return e
         end
     end
 end
-function name(mop::Dict)
-    if haskey(mop, "base_name")
-        return mop["base_name"] |> String
-    else
-        throw(ArgumentError("mop missing 'base_name' key: $mop"))
-    end
-end
-iszscore(config::Dict) = haskey(config, "zscore") && config["zscore"] == true
-function isabs(config::Dict)
-    return haskey(config, "abs") && config["abs"] == true
-end
-iszscore(x) = false
-isabs(x) = false
 
-"""
-    flatten_config(config::Dict)
-
-Takes a config dict where values may be lists, and returns an iterator of dicts
-with all combinations (Cartesian product). Scalar values are treated as single-element lists.
-
-Example:
-    config = Dict("d" => [1.0, 0.5], "D" => [3, 5], "zscore" => true)
-    # yields 4 dicts:
-    # Dict("d" => 1.0, "D" => 3, "zscore" => true)
-    # Dict("d" => 1.0, "D" => 5, "zscore" => true)
-    # Dict("d" => 0.5, "D" => 3, "zscore" => true)
-    # Dict("d" => 0.5, "D" => 5, "zscore" => true)
-"""
-function flatten_config(config::Dict)
-    keys = collect(Base.keys(config))
-    # Wrap scalars in a vector, keep vectors as-is
-    values = [v isa Vector ? v : [v] for v in [config[k] for k in keys]]
-    # Cartesian product of all value combinations
-    return (Dict(zip(keys, combo)) for combo in Iterators.product(values...))
-end
-
-"""
-    format_param_value(val)
-
-Format a parameter value for use in feature labels, matching pyhctsa's _format_param_value.
-- Boolean parameters return their key when true and are omitted when false.
-- Negative numbers get 'm' prefix (e.g., -1 -> "m1")
-- Floats between 0-1 use '0p' format (e.g., 0.5 -> "0p5")
-- Other floats use 'p' for decimal point (e.g., 1.5 -> "1p5")
-- Lists show as "start_end" if contiguous range, else joined with "_"
-"""
-function format_param_value(val::Bool, key::Union{Nothing, String} = nothing)
-    return val ? (isnothing(key) ? "" : key) : ""
-end
-
-function format_param_value(val::Number, key::Union{Nothing, String} = nothing)
-    if val < 0
-        return "m" * format_param_value(-val)
-    elseif val == floor(val)
-        return string(Int(val))
-    elseif 0 < val < 1
-        # "0p" + digits after decimal, strip trailing zeros
-        return "0p" * rstrip(split(string(val), ".")[2], '0')
-    else
-        # Replace '.' with 'p', strip trailing zeros and 'p'
-        s = replace(string(val), "." => "p")
-        return rstrip(rstrip(s, '0'), 'p')
-    end
-end
-
-function format_param_value(val::AbstractVector, key::Union{Nothing, String} = nothing)
-    # Check if contiguous integer range
-    if length(val) > 1 && all(x -> x isa Number, val)
-        diffs = diff(val)
-        if all(==(1), diffs)
-            return format_param_value(first(val)) * "_to_" * format_param_value(last(val))
-        end
-    end
-    return join(format_param_value.(val), "_")
-end
-
-format_param_value(val, key::Union{Nothing, String} = nothing) = string(val)
-
-"""
-    name_config(config::Dict, mopconfig::Dict; do_zscore::Bool=true, do_absval::Bool=false)
-
-Generate the parameter suffix for a feature name, matching pyhctsa's naming convention.
-If ordered_args is provided, parameters are ordered accordingly.
-Excludes preprocessing keys from the name.
-"""
-function name_config(
-        config::Dict, mopconfig::Dict; do_zscore::Bool = true,
-        do_absval::Bool = false
-    )
-    # Filter out preprocessing keys
-    params = filter(p -> _keystring(p.first) ∉ PREPROCESS_CONFIG_KEYS, config)
-    params_by_string = Dict(_keystring(k) => v for (k, v) in params)
-    parts = String[]
-
-    if haskey(mopconfig, "ordered_args") && !isnothing(mopconfig["ordered_args"]) &&
-            !isempty(mopconfig["ordered_args"])
-        # Use ordered_args to determine parameter order
-        for arg in mopconfig["ordered_args"]
-            arg_str = _keystring(arg)
-            if haskey(params_by_string, arg_str)
-                formatted = format_param_value(params_by_string[arg_str], arg_str)
-                !isempty(formatted) && push!(parts, formatted)
-            end
-        end
-        if isempty(parts) && !isempty(mopconfig["ordered_args"])
-            @warn "ordered_args references keys not in config" ordered_args = mopconfig["ordered_args"] params
-        end
-    else
-        # Default: "key{value}" format for each param
-        for (k, v) in params
-            key = String(k)
-            formatted = format_param_value(v, key)
-            if isempty(formatted)
-                continue
-            end
-            if v isa Bool
-                push!(parts, formatted)
-            else
-                push!(parts, "$(k)$(formatted)")
-            end
-        end
-    end
-
-    label_suffix = isempty(parts) ? "" : "_" * join(parts, "_")
-    if !do_zscore
-        label_suffix *= "_raw"
-    end
-    if do_absval
-        label_suffix *= "_abs"
-    end
-    return label_suffix
-end
-
-as_numpy(x) = Py(collect(x)).to_numpy(; copy = false)
-
-# * Preprocessing features
-using Statistics
-z_score(𝐱::AbstractVector) = (𝐱 .- mean(𝐱)) ./ (std(𝐱))
-zz_score(𝐱::AbstractVector) = (z_score ∘ z_score)(𝐱)
+as_numpy(x) = Py(collect(Float64, x)).to_numpy(; copy = false)
 const numpy_identity = Feature(
     as_numpy ∘ Identity, :numpy_identity,
     "𝐱 → 𝐱", ["normalization"]
 )
-const numpy_zscore = Feature(
-    as_numpy ∘ zz_score, :numpy_zscore,
-    "𝐱 → (𝐱 - μ(𝐱))/σ(𝐱)",
-    ["normalization"]
-)
-const numpy_abs = Feature(
-    as_numpy ∘ Base.BroadcastFunction(abs), :abs, "𝐱 → |𝐱|",
-    ["normalization"]
-)
-const numpy_abs_zscore = Feature(
-    as_numpy ∘ Base.BroadcastFunction(abs) ∘
-        zz_score,
-    :numpy_abs_zscore,
-    "𝐱 → |(𝐱 - μ(𝐱))/σ(𝐱)|",
-    ["normalization"]
-)
 
-"Builds the set of mops defined by an entry in the yaml file. Note that each entry can specify more than one mop, based on the length of the config entry"
-function build_mops(module_name::String, func_name::String, mopconfig::Dict)
-    configs = mopconfig["configs"]
-    configs = map(flatten_config, configs) |> Iterators.flatten
-    features = map(configs) do config
-        do_zscore = iszscore(config)
-        do_absval = isabs(config)
-        if do_zscore && do_absval
-            super = numpy_abs_zscore
-        elseif do_zscore
-            super = numpy_zscore
-        elseif do_absval
-            super = numpy_abs
-        else
-            super = numpy_identity
-        end
-        pop!(config, "zscore", nothing)
-        pop!(config, "abs", nothing)
-        fullname = name(mopconfig) *
-            name_config(
-            config, mopconfig; do_zscore = do_zscore,
-            do_absval = do_absval
-        )
-        SuperFeature(
-            mop_func(module_name, func_name, config), Symbol(fullname),
-            description(mopconfig),
-            keywords(mopconfig), Feature(super)
-        )
+"""
+    load_config(path = "")
+
+The pyhctsa configuration at `path` (default: pyhctsa's own), as nested `Dict`s: operations module,
+then operation, then entry.
+"""
+function load_config(path = "")
+    file = pyconvert(String, pybuiltins.str(feature_calculator(path).config_path))
+    return py2dict(yaml.safe_load(read(file, String)))
+end
+
+"""
+    build_mops([module_name]; path = "")
+
+One `SuperFeature` per feature function of the pyhctsa configuration at `path` (default: pyhctsa's
+own), optionally only those of one operations module, such as `"distribution"`.
+"""
+function build_mops(module_name = nothing; path = "")
+    # pyhctsa 2 keeps the names of the MATLAB toolbox (`legacy_name`) in a file of their own
+    names_file = joinpath(dirname(pyconvert(String, pyhctsa.__file__)), "configurations", "hctsa_mapping.yaml")
+    legacy = py2dict(yaml.safe_load(read(names_file, String)))
+    entries = Dict(
+        entry["base_name"] => (m, merge(get(get(legacy, m, Dict()), op, Dict()), entry))
+            for (m, ops) in load_config(path) for (op, entry) in ops
+    )
+    labels = pyconvert(Vector{String}, pylist(feature_calculator(path).feature_funcs.keys()))
+    mops = SuperFeature[]
+    for label in labels
+        # A label is the base name of its operation, then the parameter values
+        base = argmax(length, filter(b -> startswith(label * "_", b * "_"), keys(entries)))
+        m, entry = entries[base]
+        isnothing(module_name) || m == module_name || continue
+        push!(mops, SuperFeature(mop_func(label, path), Symbol(label), description(entry), [m], numpy_identity))
     end
-    return mops = features |> SuperFeatureSet
-end
-
-function build_mops(module_name::String, mopconfigs::Dict)
-    return map(collect(mopconfigs)) do (func_name, mopconfig)
-        build_mops(module_name, func_name, mopconfig)
-    end |> Iterators.flatten |> collect |> SuperFeatureSet
-end
-
-function build_mops(mopconfigs::Dict)
-    return map(collect(mopconfigs)) do (module_name, module_configs)
-        build_mops(module_name, module_configs)
-    end |> Iterators.flatten |> collect |> SuperFeatureSet
-end
-
-function _default_config_path()
-    pyhctsa_file = pyconvert(String, PyHCTSA.pyhctsa.__file__)
-    cfg_path = normpath(joinpath(dirname(pyhctsa_file), "configurations", "hctsa.yaml"))
-    isfile(cfg_path) ||
-        throw(ArgumentError("pyhctsa configuration file not found at $cfg_path"))
-    return cfg_path
-end
-
-function load_config(path = nothing)
-    if isnothing(path)
-        path = _default_config_path()
-    end
-    config = PyHCTSA.yaml.safe_load(read(path, String)) |> PyHCTSA.py2dict
-    return config
-end
-function build_mops(module_name::String, args...)
-    config = load_config(args...)
-    return build_mops(module_name, config[module_name])
-end
-function build_mops()
-    config = load_config()
-    return build_mops(config)
+    return SuperFeatureSet(mops)
 end
 
 function convert_op(mopval, mopname = "")
@@ -514,7 +313,7 @@ function cache_mopops(
     # base_names = map(mops |> collect) do mop
     #     JSON.parse(getdescription(mop))["base_name"]
     # end
-    mopops = Dict(getnames(mops) .=> mopops)
+    mopops = Dict(String.(getnames(mops)) .=> mopops)
     open(path, "w") do io
         JSON.print(io, mopops, 2)
     end
@@ -532,12 +331,14 @@ function load_mopops(path = joinpath(@__DIR__, "../assets/mopops.json"))
 end
 
 function build_ops(mops = build_mops(), mopops = load_mopops())
-    return map(mops |> collect) do mop
+    unlisted = filter(n -> !haskey(mopops, n), String.(getnames(mops)))
+    isempty(unlisted) || @warn "Left out $(length(unlisted)) feature functions of pyhctsa $(pyhctsa.__version__) that assets/mopops.json does not list; rebuild it with `PyHCTSA.cache_mopops()`" unlisted
+    return map(filter(mop -> haskey(mopops, String(getname(mop))), collect(mops))) do mop
         description = getdescription(mop)
         keywords = getkeywords(mop)
         name = getname(mop)
         #    base_name = JSON.parse(getdescription(mop))["base_name"]
-        opnames = get(mopops, String(getname(mop)), String[])
+        opnames = mopops[String(getname(mop))]
         if isempty(opnames)
             return [
                 SuperFeature(

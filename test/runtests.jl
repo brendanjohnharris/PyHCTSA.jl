@@ -10,16 +10,6 @@ using TestItemRunner
     using PythonCall
     using TimeseriesFeatures
 
-    "Return a stable small module/function pair from the pyhctsa config."
-    function first_config_entry(config)
-        module_name = "distribution"
-        if !haskey(config, module_name)
-            module_name = first(sort(collect(keys(config))))
-        end
-        func_name = first(sort(collect(keys(config[module_name]))))
-        return module_name, func_name
-    end
-
     "Create a small stable subset of a feature set."
     function first_subset(fs, n = 12)
         all = collect(fs)
@@ -117,88 +107,43 @@ end
     @test d4["dependencies"] == String[]
 end
 
-@testitem "keywords returns labels or empty" setup = [Setup] begin
-    @test PyHCTSA.keywords(Dict("labels" => ["distribution", "location"])) ==
-        ["distribution", "location"]
-    @test PyHCTSA.keywords(Dict("labels" => "not-a-vector")) == String[]
-    @test PyHCTSA.keywords(Dict("base_name" => "x")) == String[]
-end
+@testitem "Reference values for pyhctsa 2.0.0" setup = [Setup] begin
+    # AR(1) noise from an integer generator, so that Julia and Python build the same series
+    function reference_series(n)
+        s, y = 1, 0.0
+        return map(1:n) do _
+            s = (1103515245 * s + 12345) % 2147483648
+            y = 0.7 * y + (s / 2147483648 - 0.5)
+        end
+    end
 
-@testitem "name throws without base_name" setup = [Setup] begin
-    @test_throws ArgumentError PyHCTSA.name(Dict("legacy_name" => "x"))
-end
+    mops = PyHCTSA.build_mops()
+    @test length(mops) == 1091
+    @test length(hctsa) == length(unique(getnames(hctsa))) == 6406
+    @test Symbol("quantilogram_1.q10") ∉ getnames(hctsa)    # left out by `select`
+    listed = Symbol.(readlines(joinpath(pkgdir(PyHCTSA), "assets", "hctsa90.txt")))
+    @test listed ⊆ getnames(mops)
 
-@testitem "flatten_config cartesian product" setup = [Setup] begin
-    cfg = Dict("d" => [1.0, 0.5], "D" => [3, 5], "zscore" => true)
-    flat = collect(PyHCTSA.flatten_config(cfg))
-    @test length(flat) == 4
-    @test all(haskey.(flat, Ref("d")))
-    @test all(haskey.(flat, Ref("D")))
-    @test all(haskey.(flat, Ref("zscore")))
+    reference = [    # one feature for each key of a configuration entry
+        Symbol("ac_1") => 0.7404025322876284                               # zscore: True
+        Symbol("mean_norm_raw") => -0.04265084705658811                    # zscore: False
+        Symbol("ac_10_abs") => 0.022150380408004874                        # abs
+        Symbol("ac_1_lindt") => 0.7395316971729442                         # detrend
+        Symbol("automutual_info_stats_20_gaussian_diff1.ami1") => 0.004913572680585384    # diff1
+        Symbol("fluctuation_analysis_dfa_1_mag.alpha") => 0.555986134198319     # zscore_abs
+        Symbol("fluctuation_analysis_dfa_1_sign.alpha") => 0.6969223657816754   # zscore_sign
+        Symbol("moving_threshold_0p1_0p1_dec.meanq") => 1.4082147412891441      # decimate_ac1e
+        Symbol("binary_stats_diff_dec-rank.pupstat2") => -0.029652351738241312  # decimate_ac1e-rank
+        Symbol("quantilogram_1.q05") => 0.3262105263157895                 # select
+    ]
+    y = hctsa[first.(reference)](reference_series(500))
+    @test all(isapprox.(collect(y), last.(reference); rtol = 1.0e-6))
 
-    scalar_cfg = Dict("tau" => 1, "zscore" => true)
-    scalar_flat = collect(PyHCTSA.flatten_config(scalar_cfg))
-    @test length(scalar_flat) == 1
-    @test scalar_flat[1]["tau"] == 1
-end
-
-@testitem "format_param_value semantics" setup = [Setup] begin
-    @test PyHCTSA.format_param_value(true, "zscore") == "zscore"
-    @test PyHCTSA.format_param_value(false, "zscore") == ""
-    @test PyHCTSA.format_param_value(-1) == "m1"
-    @test PyHCTSA.format_param_value(0.5) == "0p5"
-    @test PyHCTSA.format_param_value(2.75) == "2p75"
-    @test PyHCTSA.format_param_value([1, 2, 3]) == "1_to_3"
-    @test PyHCTSA.format_param_value([1, 3, 5]) == "1_3_5"
-end
-
-@testitem "name_config ordered and unordered modes" setup = [Setup] begin
-    ordered_cfg = Dict("d" => 0.5, "D" => 3, "zscore" => true, "abs" => false)
-    mopcfg_ordered = Dict("ordered_args" => ["d", "D"], "base_name" => "pol_var")
-    s1 = PyHCTSA.name_config(ordered_cfg, mopcfg_ordered; do_zscore = true, do_absval = false)
-    @test s1 == "_0p5_3"
-
-    unordered_cfg = Dict("tau" => 3, "what_method" => "ols", "zscore" => false)
-    mopcfg_unordered = Dict("base_name" => "partial_autocorr")
-    s2 = PyHCTSA.name_config(
-        unordered_cfg, mopcfg_unordered; do_zscore = false,
-        do_absval = true
-    )
-    @test startswith(s2, "_")
-    @test occursin("tau3", s2)
-    @test occursin("what_methodols", s2)
-    @test endswith(s2, "_raw_abs")
-end
-
-@testitem "zscore and abs flags" setup = [Setup] begin
-    @test PyHCTSA.iszscore(Dict("zscore" => true))
-    @test !PyHCTSA.iszscore(Dict("zscore" => false))
-    @test !PyHCTSA.iszscore("not-a-dict")
-
-    @test PyHCTSA.isabs(Dict("abs" => true))
-    @test !PyHCTSA.isabs(Dict("abs" => false))
-    @test !PyHCTSA.isabs(1)
-end
-
-@testitem "default config path resolves" setup = [Setup] begin
-    cfg_path = PyHCTSA._default_config_path()
-    @test isfile(cfg_path)
-
-    cfg = PyHCTSA.load_config(cfg_path)
-    @test cfg isa Dict
-    @test !isempty(cfg)
-end
-
-@testitem "build_mops overload consistency" setup = [Setup] begin
-    config = PyHCTSA.load_config()
-    module_name, func_name = first_config_entry(config)
-    mopconfig = config[module_name][func_name]
-
-    by_triplet = PyHCTSA.build_mops(module_name, func_name, mopconfig)
-    by_module_dict = PyHCTSA.build_mops(module_name, Dict(func_name => mopconfig))
-
-    @test length(by_triplet) > 0
-    @test length(by_triplet) == length(by_module_dict)
+    # 40 samples are too few for `min_length` (first name) and `field_min_length` (second name)
+    short = hctsa[[Symbol("drifting_mean_fix_100.max"), Symbol("range_evolve.p1"), Symbol("range_evolve.p10")]]
+    z = collect(short(reference_series(40)))
+    @test isnan(z[1]) && isnan(z[2])
+    @test z[3] ≈ 0.24708954788948811
 end
 
 @testitem "convert_op and get_op behavior" setup = [Setup] begin

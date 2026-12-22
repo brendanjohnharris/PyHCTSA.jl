@@ -11,10 +11,10 @@ using PythonCall
 using DelimitedFiles
 
 begin # * Parameters
-    lengths = logrange(50, 50000, length = 100) .|> round .|> Int |> reverse |> Dim{:length}
+    lengths = logrange(50, 10000, length = 20) .|> round .|> Int |> reverse |> Dim{:length}
     X = map(cumsum ∘ randn, lengths)
     features = PyHCTSA.build_mops()
-    features(X[end], Union{Py, PyException}) # warm up (precompile)
+    features(cumsum(randn(500)), Union{Py, PyException}) # warm up (precompile)
 end
 
 begin # * Time

@@ -39,5 +39,6 @@ profile.pb.gz
 AGENTS.md
 CLAUDE.md
 .claude
+.gitnexus/
 operations.log
 .superpowers
