@@ -153,6 +153,7 @@ end
     @test PyHCTSA.convert_op(1) == 1.0
     @test PyHCTSA.convert_op(1.25) == 1.25
     @test isnan(PyHCTSA.convert_op(Py("bad-output"), "bad-output"))
+    @test isnan(PyHCTSA.convert_op(Py(Inf))) && isnan(PyHCTSA.convert_op(Py(-Inf)))
 
     d1 = PythonCall.pydict()
     d1["answer"] = 4.0
@@ -165,6 +166,8 @@ end
     d3 = PythonCall.pydict()
     d3["other"] = 6.0
     @test isnan(PyHCTSA.get_op(d3, "missing", mop))
+    @test PyHCTSA.get_op(Py(7.0), "missing", mop) == 7.0
+    @test isnan(PyHCTSA.get_op(Py(Inf), "missing", mop))
 end
 
 @testitem "mop_quality classification" setup = [Setup] begin

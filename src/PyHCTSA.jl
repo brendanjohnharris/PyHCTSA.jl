@@ -199,7 +199,8 @@ function convert_op(mopval, mopname = "")
         @debug "Feature $mopname returned Python string output: $msg"
         return NaN
     elseif pyisinstance(mopval, numbers.Number)
-        return pyconvert(Float64, mopval)
+        y = pyconvert(Float64, mopval)
+        return isinf(y) ? NaN : y    # as pyhctsa's own `extract` does
     else
         try
             return pyconvert(Float64, mopval)
@@ -242,7 +243,7 @@ function get_op(mopval, opname, mop)
         @debug "$(getname(mop)) output has no key $opname. Valid keys: $(_mop_output_keys(mopval))"
         return NaN
     elseif pyisinstance(mopval, numbers.Number)
-        return pyconvert(Float64, mopval)
+        return convert_op(mopval, opname)
     elseif pyisinstance(mopval, numpy.ndarray)
         @debug "$(getname(mop)) output $mopval is not subscriptable; maybe it errored and returned NaN?"
         return NaN
