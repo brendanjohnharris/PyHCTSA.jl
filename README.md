@@ -67,7 +67,7 @@ Python warnings are controlled separately via `PYTHON_WARNING_LEVEL`, which is p
 - `PyHCTSA.build_mops(...)`: Build master operations from config.
 - `PyHCTSA.cache_mopops(mops, path)`: Cache mop output-key structure.
 - `PyHCTSA.build_ops(mops, mopops)`: Build scalar operation set.
-- `PyHCTSA.testdata(name)`: Load packaged test datasets.
+- `PyHCTSA.testdata(name)`: Load test datasets (downloaded on first use).
 
 
 ## Notes
