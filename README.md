@@ -28,7 +28,7 @@ Y = hctsa(X)
 
 # Or select features
 ops = hctsa[[:ac_1, :ac_2]]
-A = ac(X)
+A = ops(X)
 ```
 
 
@@ -67,8 +67,9 @@ Python warnings are controlled separately via `PYTHON_WARNING_LEVEL`, which is p
 - `PyHCTSA.build_mops(...)`: Build master operations from config.
 - `PyHCTSA.cache_mopops(mops, path)`: Cache mop output-key structure.
 - `PyHCTSA.build_ops(mops, mopops)`: Build scalar operation set.
-- `PyHCTSA.testdata(name)`: Load packaged test datasets.
+- `PyHCTSA.testdata(name)`: Load test datasets (downloaded on first use).
 
 
 ## Notes
-- Some features can differ from pyhctsa due to numerical differences between Julia and Python (especially features that take logarithms of numbers near zero).
+- `hctsa` contains the 6406 features of pyhctsa 2.0.0; `hctsa90` contains the 5124 features from the fastest 90% of master operations.
+- pyhctsa is licensed under GPL-3.0-or-later; PyHCTSA.jl is licensed under MIT.

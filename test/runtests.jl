@@ -10,16 +10,6 @@ using TestItemRunner
     using PythonCall
     using TimeseriesFeatures
 
-    "Return a stable small module/function pair from the pyhctsa config."
-    function first_config_entry(config)
-        module_name = "distribution"
-        if !haskey(config, module_name)
-            module_name = first(sort(collect(keys(config))))
-        end
-        func_name = first(sort(collect(keys(config[module_name]))))
-        return module_name, func_name
-    end
-
     "Create a small stable subset of a feature set."
     function first_subset(fs, n = 12)
         all = collect(fs)
@@ -33,6 +23,7 @@ end
     @test config isa Dict
     @test !isempty(config)
     @test haskey(config, "distribution")
+    @test isfile(PyHCTSA._default_config_path())
 end
 
 @testitem "build_mops" setup = [Setup] begin
@@ -117,88 +108,102 @@ end
     @test d4["dependencies"] == String[]
 end
 
-@testitem "keywords returns labels or empty" setup = [Setup] begin
-    @test PyHCTSA.keywords(Dict("labels" => ["distribution", "location"])) ==
-        ["distribution", "location"]
-    @test PyHCTSA.keywords(Dict("labels" => "not-a-vector")) == String[]
-    @test PyHCTSA.keywords(Dict("base_name" => "x")) == String[]
+@testitem "Reference values for pyhctsa 2.0.0" setup = [Setup] begin
+    # AR(1) noise from an integer generator, so that Julia and Python build the same series
+    function reference_series(n)
+        s, y = 1, 0.0
+        return map(1:n) do _
+            s = (1103515245 * s + 12345) % 2147483648
+            y = 0.7 * y + (s / 2147483648 - 0.5)
+        end
+    end
+
+    mops = PyHCTSA.build_mops()
+    @test length(mops) == 1091
+    @test length(hctsa) == length(unique(getnames(hctsa))) == 6406
+    @test Symbol("quantilogram_1.q10") ∉ getnames(hctsa)    # left out by `select`
+    listed = Symbol.(readlines(joinpath(pkgdir(PyHCTSA), "assets", "hctsa90.txt")))
+    @test listed ⊆ getnames(mops)
+
+    reference = [    # one feature for each key of a configuration entry
+        Symbol("ac_1") => 0.7404025322876284                               # zscore: True
+        Symbol("mean_norm_raw") => -0.04265084705658811                    # zscore: False
+        Symbol("ac_10_abs") => 0.022150380408004874                        # abs
+        Symbol("ac_1_lindt") => 0.7395316971729442                         # detrend
+        Symbol("automutual_info_stats_20_gaussian_diff1.ami1") => 0.004913572680585384    # diff1
+        Symbol("fluctuation_analysis_dfa_1_mag.alpha") => 0.555986134198319     # zscore_abs
+        Symbol("fluctuation_analysis_dfa_1_sign.alpha") => 0.6969223657816754   # zscore_sign
+        Symbol("moving_threshold_0p1_0p1_dec.meanq") => 1.4082147412891441      # decimate_ac1e
+        Symbol("binary_stats_diff_dec-rank.pupstat2") => -0.029652351738241312  # decimate_ac1e-rank
+        Symbol("quantilogram_1.q05") => 0.3262105263157895                 # select
+    ]
+    y = hctsa[first.(reference)](reference_series(500))
+    @test all(isapprox.(collect(y), last.(reference); rtol = 1.0e-6))
+
+    # 40 samples are too few for `min_length` (first name) and `field_min_length` (second name)
+    short = hctsa[[Symbol("moving_threshold_0p1_0p02.meanq"), Symbol("range_evolve.p1"), Symbol("range_evolve.p10")]]
+    z = collect(short(reference_series(40)))
+    @test isnan(z[1]) && isnan(z[2])
+    @test z[3] ≈ 0.24708954788948811
 end
 
-@testitem "name throws without base_name" setup = [Setup] begin
-    @test_throws ArgumentError PyHCTSA.name(Dict("legacy_name" => "x"))
-end
+@testitem "Preprocessing is shared" setup = [Setup] begin
+    input(f) = getname(getsuper(f))
+    @test input(hctsa[:ac_1]) == :numpy_zscore
+    @test input(getsuper(hctsa[Symbol("quantilogram_1.q05")])) == :numpy_zscore
+    @test input(hctsa[:ac_10_abs]) == :numpy_abs_zscore
+    @test input(hctsa[:mean_norm_raw]) == :numpy_identity
+    @test input(hctsa[:ac_1_lindt]) == :numpy_identity    # pyhctsa z-scores again after detrending
 
-@testitem "flatten_config cartesian product" setup = [Setup] begin
-    cfg = Dict("d" => [1.0, 0.5], "D" => [3, 5], "zscore" => true)
-    flat = collect(PyHCTSA.flatten_config(cfg))
-    @test length(flat) == 4
-    @test all(haskey.(flat, Ref("d")))
-    @test all(haskey.(flat, Ref("D")))
-    @test all(haskey.(flat, Ref("zscore")))
-
-    scalar_cfg = Dict("tau" => 1, "zscore" => true)
-    scalar_flat = collect(PyHCTSA.flatten_config(scalar_cfg))
-    @test length(scalar_flat) == 1
-    @test scalar_flat[1]["tau"] == 1
-end
-
-@testitem "format_param_value semantics" setup = [Setup] begin
-    @test PyHCTSA.format_param_value(true, "zscore") == "zscore"
-    @test PyHCTSA.format_param_value(false, "zscore") == ""
-    @test PyHCTSA.format_param_value(-1) == "m1"
-    @test PyHCTSA.format_param_value(0.5) == "0p5"
-    @test PyHCTSA.format_param_value(2.75) == "2p75"
-    @test PyHCTSA.format_param_value([1, 2, 3]) == "1_to_3"
-    @test PyHCTSA.format_param_value([1, 3, 5]) == "1_3_5"
-end
-
-@testitem "name_config ordered and unordered modes" setup = [Setup] begin
-    ordered_cfg = Dict("d" => 0.5, "D" => 3, "zscore" => true, "abs" => false)
-    mopcfg_ordered = Dict("ordered_args" => ["d", "D"], "base_name" => "pol_var")
-    s1 = PyHCTSA.name_config(ordered_cfg, mopcfg_ordered; do_zscore = true, do_absval = false)
-    @test s1 == "_0p5_3"
-
-    unordered_cfg = Dict("tau" => 3, "what_method" => "ols", "zscore" => false)
-    mopcfg_unordered = Dict("base_name" => "partial_autocorr")
-    s2 = PyHCTSA.name_config(
-        unordered_cfg, mopcfg_unordered; do_zscore = false,
-        do_absval = true
-    )
-    @test startswith(s2, "_")
-    @test occursin("tau3", s2)
-    @test occursin("what_methodols", s2)
-    @test endswith(s2, "_raw_abs")
-end
-
-@testitem "zscore and abs flags" setup = [Setup] begin
-    @test PyHCTSA.iszscore(Dict("zscore" => true))
-    @test !PyHCTSA.iszscore(Dict("zscore" => false))
-    @test !PyHCTSA.iszscore("not-a-dict")
-
-    @test PyHCTSA.isabs(Dict("abs" => true))
-    @test !PyHCTSA.isabs(Dict("abs" => false))
-    @test !PyHCTSA.isabs(1)
-end
-
-@testitem "default config path resolves" setup = [Setup] begin
-    cfg_path = PyHCTSA._default_config_path()
-    @test isfile(cfg_path)
-
-    cfg = PyHCTSA.load_config(cfg_path)
-    @test cfg isa Dict
-    @test !isempty(cfg)
+    fs = hctsa[[:ac_1, :ac_2, Symbol("quantilogram_1.q05"), Symbol("fluctuation_analysis_dfa_1_mag.alpha")]]
+    n = Ref(0)
+    z_score = PyHCTSA.utils.z_score
+    counted = pyfunc(x -> (n[] += 1; z_score(x)))
+    try
+        PyHCTSA.utils.z_score = PyHCTSA.calculator.z_score = counted    # the shared step, and pyhctsa's own
+        fs(randn(200))
+    finally
+        PyHCTSA.utils.z_score = PyHCTSA.calculator.z_score = z_score
+    end
+    @test n[] == 2    # for features with one output, then for functions with several
 end
 
 @testitem "build_mops overload consistency" setup = [Setup] begin
+    names(args...) = getnames(PyHCTSA.build_mops(args...))
     config = PyHCTSA.load_config()
-    module_name, func_name = first_config_entry(config)
-    mopconfig = config[module_name][func_name]
+    @test issetequal(names(config), names())    # includes functions named after a `!range`
+    @test names("distribution") ⊆ names()
+    @test names("distribution", PyHCTSA._default_config_path()) == names("distribution")
+    @test issetequal(names("distribution", config["distribution"]), names("distribution"))
+    @test names("distribution", "mean", config["distribution"]["mean"]) ⊆ names("distribution")
+    @test_throws PyException PyHCTSA.build_mops("not_a_module")
 
-    by_triplet = PyHCTSA.build_mops(module_name, func_name, mopconfig)
-    by_module_dict = PyHCTSA.build_mops(module_name, Dict(func_name => mopconfig))
+    r = PyHCTSA.yaml.safe_load("!range [1, 6, 3]")    # 1, 4, 7: pyhctsa rounds the number of steps
+    @test PyHCTSA.py2dict(r) == pyconvert(Vector, r) == pyconvert(Vector, PyHCTSA.dict2py(PyHCTSA.py2dict(r)))
+end
 
-    @test length(by_triplet) > 0
-    @test length(by_triplet) == length(by_module_dict)
+@testitem "Custom configuration" setup = [Setup] begin
+    using Serialization
+    entry = Dict("base_name" => "ac", "ordered_args" => ["tau"], "configs" => [Dict("tau" => [1, 7], "zscore" => true)])
+    mops = PyHCTSA.build_mops("correlation", "autocorr", entry)
+    @test getnames(mops) == [:ac_1, :ac_7]
+    entry["configs"][1]["tau"] = (1, 7)    # the same as a vector
+    @test getnames(PyHCTSA.build_mops("correlation", "autocorr", entry)) == [:ac_1, :ac_7]
+    entry["configs"] = repeat(entry["configs"], 2)
+    @test_throws ArgumentError PyHCTSA.build_mops("correlation", "autocorr", entry)
+
+    x = randn(200)
+    io = IOBuffer()
+    serialize(io, mops[2])
+    empty!(PyHCTSA.feature_funcs)    # as on a new Distributed worker
+    @test pyconvert(Float64, deserialize(seekstart(io))(x)) == hctsa[:ac_7](x)
+end
+
+@testitem "Labelled series" setup = [Setup] begin
+    using PyHCTSA.DimensionalData
+    x = randn(200)
+    fs = hctsa[[:ac_1, :mean_norm_raw]]
+    @test collect(fs(DimArray(x, (Ti(1:200),)))) == collect(fs(x))
 end
 
 @testitem "convert_op and get_op behavior" setup = [Setup] begin
@@ -208,6 +213,9 @@ end
     @test PyHCTSA.convert_op(1) == 1.0
     @test PyHCTSA.convert_op(1.25) == 1.25
     @test isnan(PyHCTSA.convert_op(Py("bad-output"), "bad-output"))
+    @test isnan(PyHCTSA.convert_op(Py(Inf))) && isnan(PyHCTSA.convert_op(Py(-Inf)))
+    @test isnan(PyHCTSA.convert_op(Py(1.0 + 2.0im))) && PyHCTSA.convert_op(Py(1.0 + 0.0im)) == 1.0
+    @test isnan(PyHCTSA.convert_op(PyHCTSA.numpy.zeros(2))) && PyHCTSA.convert_op(PyHCTSA.numpy.ones(1)) == 1.0
 
     d1 = PythonCall.pydict()
     d1["answer"] = 4.0
@@ -220,14 +228,28 @@ end
     d3 = PythonCall.pydict()
     d3["other"] = 6.0
     @test isnan(PyHCTSA.get_op(d3, "missing", mop))
+    @test PyHCTSA.get_op(Py(7.0), "missing", mop) == 7.0
+    @test isnan(PyHCTSA.get_op(Py(Inf), "missing", mop))
+
+    for bad in (pybuiltins.ValueError("bad"), PythonCall.pylist([1, 2]))
+        @test isnan(PyHCTSA.convert_op(bad, "bad"))
+        @test isnan(PyHCTSA.get_op(bad, "missing", mop))
+    end
+    @test isnan(PyHCTSA.get_op(PyHCTSA.numpy.zeros(2), "missing", mop))
+end
+
+@testitem "Features that raise an exception give NaN" setup = [Setup] begin
+    # pyhctsa cannot z-score a constant series
+    fs = hctsa[[:ac_1, Symbol("quantilogram_1.q05")]]
+    @test all(isnan, fs(ones(200)))
 end
 
 @testitem "mop_quality classification" setup = [Setup] begin
     d = PythonCall.pydict()
     d["x"] = 1
-    vals = Any[1.0, Py(2), Py("bad"), d]
+    vals = Any[1.0, Py(2), Py("bad"), d, pybuiltins.ValueError("bad"), PyHCTSA.numpy.zeros(2), PythonCall.pylist([1])]
     q = PyHCTSA.mop_quality(vals)
-    @test q == [true, true, false, true]
+    @test q == [true, true, false, true, false, true, false]
 end
 
 @testitem "cache_mopops and load_mopops round-trip" setup = [Setup] begin
@@ -246,6 +268,17 @@ end
     loaded = PyHCTSA.load_mopops(tmp)
     @test loaded isa JSON.Object
     @test sort(string.(keys(loaded))) == sort(string.(keys(mopops)))
+
+    # Most functions of this module have several outputs
+    several, _ = PyHCTSA.cache_mopops(PyHCTSA.build_mops("medical"), tmp)
+    packaged = PyHCTSA.load_mopops()
+    @test any(!isempty, values(several))
+    @test all(name -> several[name] == packaged[name], keys(several))
+end
+
+@testitem "hctsa90 falls back to all features without its asset" setup = [Setup] begin
+    fs = @test_logs (:warn, r"hctsa90 asset not found") PyHCTSA.load_hctsa90(hctsa, tempname())
+    @test length(fs) == length(hctsa)
 end
 
 @testitem "build_ops works with subset and mopops" setup = [Setup] begin
@@ -264,6 +297,38 @@ end
 
     out_mat = ops(randn(1024, 3))
     @test size(out_mat, 1) == length(ops)
+end
+
+@testitem "Array outputs" setup = [Setup] begin
+    # For a list of lags in one call, `autocorr` returns an array
+    entry = Dict("base_name" => "ac", "ordered_args" => ["tau"], "configs" => [Dict("tau" => [[1, 2, 3], collect(1:20)], "zscore" => true)])
+    mops = PyHCTSA.build_mops("correlation", "autocorr", entry)
+    path = tempname()
+    PyHCTSA.cache_mopops(mops, path)
+    ops = PyHCTSA.build_ops(mops, PyHCTSA.load_mopops(path))
+    values = [:ac_1_to_3_0, :ac_1_to_3_1, :ac_1_to_3_2]
+    @test getnames(ops) == [values; :ac_1_to_20]    # pyhctsa splits at most 16 values
+    @test getsuper(ops[:ac_1_to_3_1]) == mops[:ac_1_to_3]
+
+    x = randn(200)
+    lags = collect(hctsa[[:ac_1, :ac_2, :ac_3]](x))
+    @test [ops[v](x) for v in values] == lags    # each alone
+    y = (hctsa[[:mean_norm_raw]] + ops)([x ones(200)])
+    @test y[values, 1] == lags
+    @test all(isnan, y[:ac_1_to_20, :])
+    @test y[:mean_norm_raw, :] == hctsa[:mean_norm_raw].([x, ones(200)])
+    @test all(isnan, y[values, 2])    # pyhctsa cannot z-score a constant series
+
+    write(path, "ac_1_to_3")
+    @test getnames(PyHCTSA.load_hctsa90(ops, path)) == values
+
+    # One call for all values, and NaN where the array is shorter than listed
+    n = Ref(0)
+    f = SuperFeature(x -> (n[] += 1; PyHCTSA.as_numpy(x)), :f, "the series itself", ["test"], Identity)
+    ops = PyHCTSA.build_ops(FeatureSet([f]), Dict("f" => [0, 1, 2]))
+    @test ops([1, 2, 3]) == [1, 2, 3] && n[] == 1
+    @test isequal(collect(ops([1, 2])), [1, 2, NaN])
+    @test_throws ArgumentError PyHCTSA.build_ops(FeatureSet([f]), Dict("f" => [0, 0]))
 end
 
 @testitem "testdata API" setup = [Setup] begin

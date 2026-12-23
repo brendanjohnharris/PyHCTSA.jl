@@ -11,20 +11,21 @@ using PythonCall
 using DelimitedFiles
 
 begin # * Parameters
-    lengths = logrange(50, 50000, length = 100) .|> round .|> Int |> reverse |> Dim{:length}
-    X = map(cumsum ∘ randn, lengths)
+    lengths = logrange(50, 10000, length = 20) .|> round .|> Int |> reverse |> Dim{:length}
+    ar1(n) = accumulate((y, e) -> 0.98y + e, randn(n)) # on random walks, slow functions can give up early and look fast
     features = PyHCTSA.build_mops()
-    features(X[end], Union{Py, PyException}) # warm up (precompile)
+    features(ar1(500), Union{Py, PyException}) # warm up (precompile)
 end
 
 begin # * Time
-    times = map(Chart(Iterators.product, QualityLogger(; nlogs = 1000), Sequential()), Feat(getnames(features)), X) do name, x
+    times = map(Chart(Iterators.product, QualityLogger(; nlogs = 1000), Sequential()), Feat(getnames(features)), lengths) do name, n
         try
             f = features[name]
+            x = ar1(n) # a new series each time, or pyhctsa reuses what other functions computed on it
             t = @timed f(x)
             return t.time
         catch e
-            @warn "Error computing feature $name for length $(length(x))" exception = (e, catch_backtrace())
+            @warn "Error computing feature $name for length $n" exception = (e, catch_backtrace())
             return NaN
         end
     end
