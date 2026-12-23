@@ -214,6 +214,8 @@ end
     @test PyHCTSA.convert_op(1.25) == 1.25
     @test isnan(PyHCTSA.convert_op(Py("bad-output"), "bad-output"))
     @test isnan(PyHCTSA.convert_op(Py(Inf))) && isnan(PyHCTSA.convert_op(Py(-Inf)))
+    @test isnan(PyHCTSA.convert_op(Py(1.0 + 2.0im))) && PyHCTSA.convert_op(Py(1.0 + 0.0im)) == 1.0
+    @test isnan(PyHCTSA.convert_op(PyHCTSA.numpy.zeros(2))) && PyHCTSA.convert_op(PyHCTSA.numpy.ones(1)) == 1.0
 
     d1 = PythonCall.pydict()
     d1["answer"] = 4.0
@@ -295,6 +297,38 @@ end
 
     out_mat = ops(randn(1024, 3))
     @test size(out_mat, 1) == length(ops)
+end
+
+@testitem "Array outputs" setup = [Setup] begin
+    # For a list of lags in one call, `autocorr` returns an array
+    entry = Dict("base_name" => "ac", "ordered_args" => ["tau"], "configs" => [Dict("tau" => [[1, 2, 3], collect(1:20)], "zscore" => true)])
+    mops = PyHCTSA.build_mops("correlation", "autocorr", entry)
+    path = tempname()
+    PyHCTSA.cache_mopops(mops, path)
+    ops = PyHCTSA.build_ops(mops, PyHCTSA.load_mopops(path))
+    values = [:ac_1_to_3_0, :ac_1_to_3_1, :ac_1_to_3_2]
+    @test getnames(ops) == [values; :ac_1_to_20]    # pyhctsa splits at most 16 values
+    @test getsuper(ops[:ac_1_to_3_1]) == mops[:ac_1_to_3]
+
+    x = randn(200)
+    lags = collect(hctsa[[:ac_1, :ac_2, :ac_3]](x))
+    @test [ops[v](x) for v in values] == lags    # each alone
+    y = (hctsa[[:mean_norm_raw]] + ops)([x ones(200)])
+    @test y[values, 1] == lags
+    @test all(isnan, y[:ac_1_to_20, :])
+    @test y[:mean_norm_raw, :] == hctsa[:mean_norm_raw].([x, ones(200)])
+    @test all(isnan, y[values, 2])    # pyhctsa cannot z-score a constant series
+
+    write(path, "ac_1_to_3")
+    @test getnames(PyHCTSA.load_hctsa90(ops, path)) == values
+
+    # One call for all values, and NaN where the array is shorter than listed
+    n = Ref(0)
+    f = SuperFeature(x -> (n[] += 1; PyHCTSA.as_numpy(x)), :f, "the series itself", ["test"], Identity)
+    ops = PyHCTSA.build_ops(FeatureSet([f]), Dict("f" => [0, 1, 2]))
+    @test ops([1, 2, 3]) == [1, 2, 3] && n[] == 1
+    @test isequal(collect(ops([1, 2])), [1, 2, NaN])
+    @test_throws ArgumentError PyHCTSA.build_ops(FeatureSet([f]), Dict("f" => [0, 0]))
 end
 
 @testitem "testdata API" setup = [Setup] begin

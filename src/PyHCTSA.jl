@@ -201,12 +201,12 @@ const numpy_abs_zscore = SuperFeature(
 )
 const RESCORED = ("decimate_ac1e", "decimate_ac1e-rank", "detrend")    # pyhctsa z-scores again after these
 
-function mop_set(mops)
-    mops = collect(SuperFeature, mops)
-    names = getname.(mops)
-    repeated = unique(filter(n -> count(==(n), names) > 1, names))
-    isempty(repeated) || throw(ArgumentError("Several entries of the configuration give the names $repeated"))
-    return FeatureSet(mops)
+function superfeature_set(features)
+    features = collect(SuperFeature, features)
+    names = getname.(features)    # features are identified by their names
+    allunique(names) ||
+        throw(ArgumentError("Several features have the names $(unique(filter(n -> count(==(n), names) > 1, names)))"))
+    return FeatureSet(features)
 end
 
 """
@@ -246,19 +246,23 @@ function build_mops(module_name::String, func_name::String, mopconfig::Union{Abs
             push!(mops, SuperFeature(mop_func(label, json, i), Symbol(label), info, [module_name], super))
         end
     end
-    return mop_set(mops)
+    return superfeature_set(mops)
 end
 function build_mops(module_name::String, mopconfigs::Union{AbstractDict, Py})
-    return mop_set(mop for (f, entry) in dict2py(mopconfigs).items() for mop in build_mops(module_name, pyconvert(String, f), entry))
+    return superfeature_set(mop for (f, entry) in dict2py(mopconfigs).items() for mop in build_mops(module_name, pyconvert(String, f), entry))
 end
 function build_mops(mopconfigs::Union{AbstractDict, Py})
-    return mop_set(mop for (m, ops) in dict2py(mopconfigs).items() for mop in build_mops(pyconvert(String, m), ops))
+    return superfeature_set(mop for (m, ops) in dict2py(mopconfigs).items() for mop in build_mops(pyconvert(String, m), ops))
 end
 build_mops(module_name::String, path...) = build_mops(module_name, python_config(path...)[module_name])
 build_mops() = build_mops(python_config())
 
 function convert_op(mopval, mopname = "")
     if pyhasattr(mopval, "ndim") && pyhasattr(mopval, "size") && pyhasattr(mopval, "item")
+        if pyconvert(Int, mopval.size) != 1
+            @debug "Feature $mopname returned an array of $(mopval.size) values"
+            return NaN
+        end
         mopval = mopval.item()
     end
 
@@ -276,12 +280,11 @@ function convert_op(mopval, mopname = "")
         end
         @debug "Feature $mopname returned Python string output: $msg"
         return NaN
-    elseif pyisinstance(mopval, numbers.Number)
-        y = pyconvert(Float64, mopval)
-        return isinf(y) ? NaN : y    # as pyhctsa's own `extract` does
     else
         try
-            return pyconvert(Float64, mopval)
+            z = pyconvert(Number, mopval)
+            y = isreal(z) ? Float64(z) : NaN
+            return isinf(y) ? NaN : y    # as pyhctsa's own `extract` does
         catch e
             @debug "Failed to convert $mopname feature output to Float64. This probably means the `mopops.json` has incorrect fields for this mop:" exception = (
                 e,
@@ -298,9 +301,12 @@ function convert_op(E::PyException, mopname = "")
 end
 convert_op(x::Number, args...) = convert(Float64, x)
 
+"The keys of a dict, or the positions in an array that pyhctsa splits (one dimension, at most 16 values)"
 function _mop_output_keys(mopval)
     if pyisinstance(mopval, pybuiltins.dict)
         return pyconvert(Vector{String}, pybuiltins.list(mopval.keys()))
+    elseif pyisinstance(mopval, numpy.ndarray) && pyconvert(Int, mopval.ndim) == 1 && length(mopval) <= 16
+        return collect(0:(length(mopval) - 1))
     end
     return String[]
 end
@@ -329,6 +335,13 @@ function get_op(mopval, opname, mop)
         @debug "$(getname(mop)) output has unsupported container type for key extraction ($mopval)"
         return NaN
     end
+end
+function get_op(mopval, i::Integer, mop)    # value `i` of an array, counted from 0
+    if mopval isa PyException || i ∉ _mop_output_keys(mopval)
+        @debug "$(getname(mop)) output has no value $i: $mopval"
+        return NaN
+    end
+    return convert_op(mopval[i], "$(getname(mop))_$i")
 end
 get_op(opname, mop) = mopval -> get_op(mopval, opname, mop)
 
@@ -360,7 +373,7 @@ function cache_mopops(
     mopops = map(y) do mopval
         if mopval isa PyException || pyisinstance(mopval, pybuiltins.Exception)
             return String[]
-        elseif pyisinstance(mopval, numbers.Number) || pyisinstance(mopval, numpy.ndarray)
+        elseif pyisinstance(mopval, numbers.Number)
             return []
         else
             return _mop_output_keys(mopval)
@@ -373,7 +386,7 @@ function cache_mopops(
     test_mopops = map(y) do mopval
         if mopval isa PyException || pyisinstance(mopval, pybuiltins.Exception)
             return String[]
-        elseif pyisinstance(mopval, numbers.Number) || pyisinstance(mopval, numpy.ndarray)
+        elseif pyisinstance(mopval, numbers.Number)
             return []
         else
             return _mop_output_keys(mopval)
@@ -409,6 +422,14 @@ function load_mopops(path = joinpath(@__DIR__, "../assets/mopops.json"))
     end
 end
 
+"""
+    build_ops([mops, mopops])
+
+One feature per output of the functions in `mops`, which `mopops` lists (see `cache_mopops`): `mop`
+for a number, `mop.key` for a key of a dict, and `mop_i` for a value of an array, counted from 0 as in
+pyhctsa. The parent (`getsuper`) of a key or a value is its function, so a feature set runs the
+function once per series.
+"""
 function build_ops(mops = build_mops(), mopops = load_mopops())
     unlisted = filter(n -> !haskey(mopops, n), String.(getnames(mops)))
     isempty(unlisted) || @warn "Left out $(length(unlisted)) feature functions whose outputs `mopops` does not list; list them with `mopops, _ = PyHCTSA.cache_mopops(mops, path)`" unlisted
@@ -434,12 +455,12 @@ function build_ops(mops = build_mops(), mopops = load_mopops())
             return map(opnames) do opname
                 SuperFeature(
                     get_op(opname, mop),
-                    Symbol("$(name).$opname"),
+                    Symbol(name, opname isa Integer ? "_" : ".", opname),
                     description, keywords, mop
                 )
             end
         end
-    end |> Iterators.flatten |> collect |> Vector{SuperFeature} |> SuperFeatureSet
+    end |> Iterators.flatten |> superfeature_set
 end
 
 """
@@ -447,9 +468,8 @@ end
 
 Restrict the op-level feature set `ops` to those belonging to the fastest 90% of
 mops. The asset `hctsa90.txt` lists one surviving *mop* base name per line (the
-slowest 10% of mops were dropped; see `test/analyze_feature_times.jl`). Each op
-is named `mop` or `mop.output`, so an op is kept when its leading `mop` token is
-in the list.
+slowest 10% of mops were dropped; see `test/analyze_feature_times.jl`). An op is
+kept when it is itself in the list (a mop with one output), or when its parent is.
 """
 function load_hctsa90(
         ops = hctsa,
@@ -459,10 +479,8 @@ function load_hctsa90(
         @warn "hctsa90 asset not found at $path; falling back to the full feature set. Generate it with test/analyze_feature_times.jl."
         return ops
     end
-    keep = Set(filter(!isempty, strip.(readlines(path))))     # surviving mop base names
-    # ops are named `mop` or `mop.output`; keep every op whose mop survived
-    keep_names = filter(n -> first(split(String(n), '.')) ∈ keep, getnames(ops))
-    return ops[keep_names]
+    keep = Set(Symbol.(filter(!isempty, strip.(readlines(path)))))     # surviving mop base names
+    return ops[findall(op -> getname(op) ∈ keep || getname(getsuper(op)) ∈ keep, collect(ops))]
 end
 
 include("Artifacts.jl")
