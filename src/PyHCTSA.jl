@@ -21,6 +21,7 @@ const numpy = pynew()
 const pkgutil = pynew()
 const numbers = pynew()
 const pyjson = pynew()
+const itertools = pynew()
 const legacy_names = pynew()
 
 export hctsa, hctsa90
@@ -47,6 +48,7 @@ function __init__()
     pycopy!(numpy, pyimport("numpy"))
     pycopy!(numbers, pyimport("numbers"))
     pycopy!(pyjson, pyimport("json"))
+    pycopy!(itertools, pyimport("itertools"))
     # pyhctsa 2 keeps the names of the MATLAB toolbox (`legacy_name`) in a file of their own
     pycopy!(legacy_names, python_config(_default_config_path("hctsa_mapping.yaml")))
 
@@ -140,15 +142,15 @@ then operation, then entry. A `!range` becomes a Julia range.
 load_config(path = nothing) = py2dict(python_config(path))
 
 "The functions that pyhctsa built in this process, by the configuration (as JSON) they were built from"
-const feature_funcs = Dict{String, Vector{Py}}()
+const feature_funcs = Dict{String, Py}()
 
 """
-    mop_func(label, config, i)
+    mop_func(label, config)
 
-A function that calls the `i`th feature function that pyhctsa builds from `config`, a configuration
-written as JSON.
+A function that calls the feature function that pyhctsa builds from `config`, the configuration of one
+call written as JSON. Functions of the same call are identical (`===`), so they can be compared.
 """
-function mop_func(label::String, config::String, i::Integer)
+function mop_func(label::String, config::String)
     # Hold only plain data, never a `Py`: the closure is serialized to Distributed workers, and
     # PythonCall's pickling of `Py` objects is not robust under the cluster's multithreaded/high-GC
     # conditions (UnicodeDecodeError/UnpicklingError/EOFError on workers). Each worker builds the
@@ -157,10 +159,10 @@ function mop_func(label::String, config::String, i::Integer)
         x isa PyException && return x    # the series could not be z-scored
         try
             return PythonCall.GIL.@lock begin
-                funcs = get!(feature_funcs, config) do
-                    collect(calculator.FeatureCalculator._from_config(pyjson.loads(config)).feature_funcs.values())
+                func = get!(feature_funcs, config) do
+                    only(calculator.FeatureCalculator._from_config(pyjson.loads(config)).feature_funcs.values())
                 end
-                funcs[i](x)
+                func(x)
             end
         catch e
             @debug "Error computing feature $label" exception = (e, catch_backtrace())
@@ -200,6 +202,7 @@ const numpy_abs_zscore = SuperFeature(
     "𝐱 → |(𝐱 - μ(𝐱))/σ(𝐱)|", ["normalization"], Identity
 )
 const RESCORED = ("decimate_ac1e", "decimate_ac1e-rank", "detrend")    # pyhctsa z-scores again after these
+const NOT_PARAMETERS = ("zscore", "abs", "preprocess", "select", "exclude")    # settings that pyhctsa does not pass on
 
 function superfeature_set(features)
     features = collect(SuperFeature, features)
@@ -241,9 +244,12 @@ function build_mops(module_name::String, func_name::String, mopconfig::Union{Abs
         else
             super = numpy_identity
         end
-        json = pyconvert(String, pyjson.dumps(with(config)))
-        for (i, label) in enumerate(pyconvert(Vector{String}, pylist(labels)))
-            push!(mops, SuperFeature(mop_func(label, json, i), Symbol(label), info, [module_name], super))
+        params = filter(∉(NOT_PARAMETERS), pyconvert(Vector{String}, pylist(config)))
+        lists = [pyisinstance(config[p], pybuiltins.list) ? config[p] : pylist([config[p]]) for p in params]
+        for (label, values) in zip(pyconvert(Vector{String}, pylist(labels)), itertools.product(lists...))
+            call = config | pydict(p => pylist([v]) for (p, v) in zip(params, values))    # one value per parameter
+            json = pyconvert(String, pyjson.dumps(with(call); sort_keys = true))    # sorted: a `Dict` has no fixed order
+            push!(mops, SuperFeature(mop_func(label, json), Symbol(label), info, [module_name], super))
         end
     end
     return superfeature_set(mops)
@@ -311,9 +317,9 @@ function _mop_output_keys(mopval)
     return String[]
 end
 
-function get_op(mopval, opname, mop)
+function get_op(mopval, opname, mopname)
     if mopval isa PyException || pyisinstance(mopval, pybuiltins.Exception)
-        @debug "Feature $(getname(mop)).$opname returned an exception when extracting dict key" exception = (
+        @debug "Feature $mopname.$opname returned an exception when extracting dict key" exception = (
             mopval,
             catch_backtrace(),
         )
@@ -324,26 +330,26 @@ function get_op(mopval, opname, mop)
         elseif haskey(mopval, "out")
             return convert_op(mopval["out"], opname)
         end
-        @debug "$(getname(mop)) output has no key $opname. Valid keys: $(_mop_output_keys(mopval))"
+        @debug "$mopname output has no key $opname. Valid keys: $(_mop_output_keys(mopval))"
         return NaN
     elseif pyisinstance(mopval, numbers.Number)
         return convert_op(mopval, opname)
     elseif pyisinstance(mopval, numpy.ndarray)
-        @debug "$(getname(mop)) output $mopval is not subscriptable; maybe it errored and returned NaN?"
+        @debug "$mopname output $mopval is not subscriptable; maybe it errored and returned NaN?"
         return NaN
     else
-        @debug "$(getname(mop)) output has unsupported container type for key extraction ($mopval)"
+        @debug "$mopname output has unsupported container type for key extraction ($mopval)"
         return NaN
     end
 end
-function get_op(mopval, i::Integer, mop)    # value `i` of an array, counted from 0
+function get_op(mopval, i::Integer, mopname)    # value `i` of an array, counted from 0
     if mopval isa PyException || i ∉ _mop_output_keys(mopval)
-        @debug "$(getname(mop)) output has no value $i: $mopval"
+        @debug "$mopname output has no value $i: $mopval"
         return NaN
     end
-    return convert_op(mopval[i], "$(getname(mop))_$i")
+    return convert_op(mopval[i], "$(mopname)_$i")
 end
-get_op(opname, mop) = mopval -> get_op(mopval, opname, mop)
+get_op(opname, mopname) = mopval -> get_op(mopval, opname, mopname)
 
 function mop_quality(y)
     return Q = map(y) do mopval
@@ -437,15 +443,13 @@ function build_ops(mops = build_mops(), mopops = load_mopops())
         description = getdescription(mop)
         keywords = getkeywords(mop)
         name = getname(mop)
+        func = getmethod(getfeature(mop))
         #    base_name = JSON.parse(getdescription(mop))["base_name"]
         opnames = mopops[String(getname(mop))]
         if isempty(opnames)
             return [
                 SuperFeature(
-                    x -> convert_op(
-                        ((getmethod ∘ getfeature)(mop))(x),
-                        name
-                    ), name,
+                    x -> convert_op(func(x), name), name,
                     description,
                     keywords, getsuper(mop)
                 ),
@@ -454,7 +458,7 @@ function build_ops(mops = build_mops(), mopops = load_mopops())
         else
             return map(opnames) do opname
                 SuperFeature(
-                    get_op(opname, mop),
+                    get_op(opname, name),
                     Symbol(name, opname isa Integer ? "_" : ".", opname),
                     description, keywords, mop
                 )

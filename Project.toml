@@ -30,7 +30,7 @@ Preferences = "1.5.2"
 PythonCall = "0.9.22"
 Reexport = "1"
 Statistics = "1.10"
-TimeseriesFeatures = "0.7"
+TimeseriesFeatures = "0.8"
 julia = "1.10"
 
 [extras]

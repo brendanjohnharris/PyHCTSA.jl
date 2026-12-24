@@ -165,7 +165,7 @@ end
     finally
         PyHCTSA.utils.z_score = PyHCTSA.calculator.z_score = z_score
     end
-    @test n[] == 2    # for features with one output, then for functions with several
+    @test n[] == 1    # for functions with one output and with several
 end
 
 @testitem "build_mops overload consistency" setup = [Setup] begin
@@ -197,6 +197,36 @@ end
     serialize(io, mops[2])
     empty!(PyHCTSA.feature_funcs)    # as on a new Distributed worker
     @test pyconvert(Float64, deserialize(seekstart(io))(x)) == hctsa[:ac_7](x)
+end
+
+@testitem "Functions of the same call are identical" setup = [Setup] begin
+    func(f) = getmethod(getfeature(f))
+    same(f, g = hctsa[getname(f)]) = func(f) === func(g) && func(getsuper(f)) === func(getsuper(g))
+    entries = PyHCTSA.load_config()["entropy"]    # in another order than the default configuration
+    @test all(same, PyHCTSA.build_ops(PyHCTSA.build_mops("entropy", entries)))
+
+    ac = PyHCTSA.load_config()["correlation"]["autocorr"]
+    ac["configs"] = [Dict("tau" => [7, 1], "zscore" => true)]    # part of pyhctsa's list, in another order
+    @test all(same, PyHCTSA.build_ops(PyHCTSA.build_mops("correlation", "autocorr", ac)))
+
+    entry = entries["sample_entropy"]
+    entry["configs"] = [merge(c, Dict("theiler_win" => 0)) for c in entry["configs"] if haskey(c, "theiler_win")]
+    changed = PyHCTSA.build_ops(PyHCTSA.build_mops("entropy", "sample_entropy", entry))
+    @test getnames(changed) ⊆ getnames(hctsa) && !any(same, changed)    # the names do not show `theiler_win`
+end
+
+@testitem "Joined feature sets" setup = [Setup] begin
+    config = PyHCTSA.load_config()
+    @test getnames(hctsa + PyHCTSA.build_ops(PyHCTSA.build_mops("entropy", config["entropy"]))) == getnames(hctsa)
+
+    # `quantilogram_1` with another `select`: each feature has the outputs of its own function
+    entry = config["correlation"]["quantilogram"]
+    entry["configs"] = [Dict("lag" => 1, "zscore" => true, "select" => ["q10"])]
+    mops = PyHCTSA.build_mops("correlation", "quantilogram", entry)
+    q05, q10 = hctsa[[Symbol("quantilogram_1.q05")]], PyHCTSA.build_ops(mops, Dict("quantilogram_1" => ["q10"]))
+    x = randn(200)
+    @test isequal(collect((q05 + q10)(x)), [collect(q05(x)); collect(q10(x))])
+    @test_throws ArgumentError q05 + PyHCTSA.build_ops(mops, Dict("quantilogram_1" => ["q05"]))
 end
 
 @testitem "Labelled series" setup = [Setup] begin
