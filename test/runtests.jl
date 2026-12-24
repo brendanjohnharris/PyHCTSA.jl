@@ -199,6 +199,22 @@ end
     @test pyconvert(Float64, deserialize(seekstart(io))(x)) == hctsa[:ac_7](x)
 end
 
+@testitem "Functions of the same call are identical" setup = [Setup] begin
+    func(f) = getmethod(getfeature(f))
+    same(f, g = hctsa[getname(f)]) = func(f) === func(g) && func(getsuper(f)) === func(getsuper(g))
+    entries = PyHCTSA.load_config()["entropy"]    # in another order than the default configuration
+    @test all(same, PyHCTSA.build_ops(PyHCTSA.build_mops("entropy", entries)))
+
+    ac = PyHCTSA.load_config()["correlation"]["autocorr"]
+    ac["configs"] = [Dict("tau" => [7, 1], "zscore" => true)]    # part of pyhctsa's list, in another order
+    @test all(same, PyHCTSA.build_ops(PyHCTSA.build_mops("correlation", "autocorr", ac)))
+
+    entry = entries["sample_entropy"]
+    entry["configs"] = [merge(c, Dict("theiler_win" => 0)) for c in entry["configs"] if haskey(c, "theiler_win")]
+    changed = PyHCTSA.build_ops(PyHCTSA.build_mops("entropy", "sample_entropy", entry))
+    @test getnames(changed) ⊆ getnames(hctsa) && !any(same, changed)    # the names do not show `theiler_win`
+end
+
 @testitem "Labelled series" setup = [Setup] begin
     using PyHCTSA.DimensionalData
     x = randn(200)
